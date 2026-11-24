@@ -49,6 +49,7 @@ import {
   validateInspectionDraftForSave,
   validateInspectionSectionItems,
 } from '../utils';
+import { checkPoleData, type PoleDataWarning } from '@ascure/shared-utils';
 import {
   AppButton,
   EmptyState,
@@ -846,6 +847,20 @@ export function InspectionFormScreen() {
     }
   }
 
+  function confirmDataWarnings(warnings: PoleDataWarning[]): Promise<boolean> {
+    return new Promise((resolve) => {
+      Alert.alert(
+        'Check before submitting',
+        warnings.map((warning) => `• ${warning.message}`).join('\n\n'),
+        [
+          { text: 'Go back', style: 'cancel', onPress: () => resolve(false) },
+          { text: 'Submit anyway', onPress: () => resolve(true) },
+        ],
+        { cancelable: true, onDismiss: () => resolve(false) },
+      );
+    });
+  }
+
   async function handleSubmitInspection() {
     if (!form || isReadOnly) {
       return;
@@ -882,6 +897,19 @@ export function InspectionFormScreen() {
 
     if (supportedResults.length === 0) {
       setError('This form does not contain any supported checklist items for submission.');
+      return;
+    }
+
+    // Soft data checks (same rule the office sees on the visit page): no cable
+    // count entered, or Catatan written with no defect ticked. Never blocks —
+    // the crew can go back and fix it, or submit as is.
+    const templateItems = form.template.sections.flatMap((section) => section.items);
+    const dataWarnings = checkPoleData({
+      items: templateItems,
+      valueOf: (item) => draftValues[(item as (typeof templateItems)[number]).id],
+      hasDefect: templateItems.some((item) => isDefectAnswer(item, draftValues[item.id])),
+    });
+    if (dataWarnings.length > 0 && !(await confirmDataWarnings(dataWarnings))) {
       return;
     }
 

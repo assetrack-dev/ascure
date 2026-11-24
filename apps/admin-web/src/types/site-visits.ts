@@ -125,6 +125,11 @@ export interface SiteVisitListItem extends SiteVisitSummary {
   functionalLocation: string | null;
   team: SiteVisitTeam | null;
   substation: SiteVisitSubstation | null;
+  /** SAVT route ends (From → To Pencawang); null on SAVR visits. */
+  fromPencawang?: SiteVisitSubstation | null;
+  toPencawang?: SiteVisitSubstation | null;
+  /** SAVT KOD TIANG (route code, e.g. "MI - KUK"). */
+  routeCode?: string | null;
   createdBy: SiteVisitUser | null;
   teamMembers: SiteVisitUser[];
   startedAt: string | null;

@@ -249,6 +249,8 @@ export default function SavtRouteSpansMap({
           disableDefaultUI
           zoomControl
           fullscreenControl
+          // Pegman: drag onto the route for Street View (owner 2026-11-24).
+          streetViewControl
           // Shops/places compete with the span labels — keep roads only.
           styles={HIDE_PLACES}
           style={{ width: "100%", height: "100%" }}

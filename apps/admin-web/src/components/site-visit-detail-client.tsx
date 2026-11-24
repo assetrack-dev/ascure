@@ -32,6 +32,7 @@ import {
 import { AppShell } from "@/components/app-shell";
 import { AuthGuard } from "@/components/auth-guard";
 import { SavtRouteSpansPanel } from "@/components/savt-route-spans-panel";
+import { SiteVisitMapCard } from "@/components/site-visit-map-card";
 import {
   Card,
   CardHead,
@@ -80,11 +81,16 @@ import {
   downloadDefectReport,
 } from "@/lib/report-templates";
 import { updateAssetCode } from "@/lib/assets";
+import { savtRouteLabel } from "@/lib/site-visit-labels";
 import { getImageSourceUrl } from "@/components/inspection-evidence-grid";
 import {
+  checkPoleData,
   checkRondaanForCompletion,
   normalizePoleInput,
+  POLE_DATA_WARNING_LABELS,
   type AssetLike,
+  type PoleDataWarning,
+  type PoleDataWarningCode,
   type RondaanCheckResult,
 } from "@ascure/shared-utils";
 import { fetchTeams, type TeamOption } from "@/lib/teams";
@@ -209,13 +215,91 @@ function DueBadge({ status }: { status: SurveyDueStatus }) {
   return <Chip tone={tone}>{label}</Chip>;
 }
 
+/** Summary of the soft pole data checks; each count toggles a row filter. */
+function PoleDataChecksBar({
+  counts,
+  active,
+  onToggle,
+}: {
+  counts: Record<PoleDataWarningCode, number>;
+  active: PoleDataWarningCode | null;
+  onToggle: (code: PoleDataWarningCode) => void;
+}) {
+  const codes = (Object.keys(counts) as PoleDataWarningCode[]).filter((code) => counts[code] > 0);
+  return (
+    <div className="mt-3 flex flex-wrap items-center gap-2 rounded-[var(--radius-control)] border border-[var(--warning-border)] bg-[var(--warning-bg)] px-3 py-2 text-[13px] text-[var(--warning-text)]">
+      <span className="inline-flex items-center gap-2 font-semibold">
+        <AlertTriangle size={15} className="shrink-0" />
+        Data checks
+      </span>
+      {codes.map((code) => (
+        <button
+          key={code}
+          type="button"
+          onClick={() => onToggle(code)}
+          aria-pressed={active === code}
+          title={active === code ? "Show all poles" : "Show only these poles"}
+          className={`rounded-full border px-2.5 py-0.5 text-[12px] font-semibold transition ${
+            active === code
+              ? "border-[var(--warning-text)] bg-[var(--warning-text)] text-[var(--panel)]"
+              : "border-[var(--warning-border)] bg-[var(--panel)] hover:bg-[var(--panel-muted)]"
+          }`}
+        >
+          {counts[code]} {POLE_DATA_WARNING_LABELS[code].toLowerCase()}
+        </button>
+      ))}
+      <span className="text-[12px] opacity-80">Warnings only — nothing is blocked.</span>
+    </div>
+  );
+}
+
+function PoleWarningChips({ warnings }: { warnings: PoleDataWarning[] | undefined }) {
+  if (!warnings || warnings.length === 0) {
+    return null;
+  }
+  return (
+    <div className="mt-1 flex flex-wrap gap-1 font-sans">
+      {warnings.map((warning) => (
+        <span
+          key={warning.code}
+          title={warning.message}
+          className="inline-flex items-center gap-1 rounded-full border border-[var(--warning-border)] bg-[var(--warning-bg)] px-1.5 py-px text-[10.5px] font-semibold text-[var(--warning-text)]"
+        >
+          <AlertTriangle size={10} />
+          {warning.label}
+        </span>
+      ))}
+    </div>
+  );
+}
+
 function displayPencawang(visit: SiteVisitDetail) {
+  // SAVT is a route survey: title it "From PE - To PE" (owner 2026-11-24).
+  const route = savtRouteLabel(visit);
+  if (route) {
+    return route;
+  }
+
   return (
     [visit.pencawangCode, visit.pencawangName]
       .map((value) => value?.trim())
       .filter(Boolean)
       .join(" - ") || "Site Visit"
   );
+}
+
+/** SAVT header line under the route title: KOD TIANG + both Pencawang codes. */
+function savtRouteSubtitle(visit: SiteVisitDetail) {
+  if (visit.surveyScope !== "SAVT") {
+    return undefined;
+  }
+  const fromCode = visit.fromPencawang?.code?.trim() || visit.pencawangCode?.trim();
+  const toCode = visit.toPencawang?.code?.trim();
+  const parts = [
+    visit.routeCode?.trim() ? `KOD TIANG ${visit.routeCode.trim()}` : null,
+    fromCode || toCode ? `${fromCode || "?"} → ${toCode || "?"}` : null,
+  ].filter(Boolean);
+  return parts.length > 0 ? parts.join(" · ") : undefined;
 }
 
 function displayTeam(visit: SiteVisitDetail) {
@@ -2326,6 +2410,8 @@ function SiteVisitDetailContent({ siteVisitId }: { siteVisitId: string }) {
   const [cycleDelta, setCycleDelta] = useState<CycleDelta | null>(null);
   const [contributions, setContributions] = useState<SiteVisitContributions | null>(null);
   const [assetSearch, setAssetSearch] = useState("");
+  // Data-check filter on Linked Assets (no cable data / Catatan without defect).
+  const [warningFilter, setWarningFilter] = useState<PoleDataWarningCode | null>(null);
   const [inspectionsExpanded, setInspectionsExpanded] = useState(false);
   const [sensorPhotoView, setSensorPhotoView] = useState<SensorPhotoView | null>(null);
   // Stable identity so the lightbox's focus effect isn't torn down/re-run (and
@@ -2848,19 +2934,69 @@ function SiteVisitDetailContent({ siteVisitId }: { siteVisitId: string }) {
     [operationalAssetRows],
   );
 
+  // Soft data checks per pole (shared with the phone's pre-submit warning):
+  // only poles with a submitted inspection have answers to check.
+  const poleWarningsByAssetId = useMemo(() => {
+    const byAssetId = new Map<string, PoleDataWarning[]>();
+    if (!visit) {
+      return byAssetId;
+    }
+    const columns = visit.checklistColumns ?? [];
+    const items = [
+      ...columns.map((column) => ({ key: column.key, label: column.label })),
+      // Catatan is pinned as its own column, so it is not in checklistColumns.
+      { key: "__catatan", label: "CATATAN" },
+    ];
+    for (const link of operationalAssetRows) {
+      const inspection = visitInspectionByAssetId.get(link.assetId);
+      if (!link.asset.latestInspectionId || inspection?.completionStatus !== "SUBMITTED") {
+        continue;
+      }
+      const warnings = checkPoleData({
+        items,
+        valueOf: (item) =>
+          item.key === "__catatan"
+            ? link.checklist?.catitan
+            : link.checklistValues?.[item.key ?? ""],
+        hasDefect: (inspection?.defectCount ?? 0) > 0,
+      });
+      if (warnings.length > 0) {
+        byAssetId.set(link.assetId, warnings);
+      }
+    }
+    return byAssetId;
+  }, [visit, operationalAssetRows, visitInspectionByAssetId]);
+  const poleWarningCounts = useMemo(() => {
+    const counts: Record<PoleDataWarningCode, number> = {
+      NO_CABLE_DATA: 0,
+      CATATAN_NO_DEFECT: 0,
+    };
+    for (const warnings of poleWarningsByAssetId.values()) {
+      for (const warning of warnings) counts[warning.code] += 1;
+    }
+    return counts;
+  }, [poleWarningsByAssetId]);
+
   const filteredAssetRows = useMemo(() => {
     const query = assetSearch.trim().toLowerCase();
+    const byWarning = warningFilter
+      ? operationalAssetRows.filter((link) =>
+          (poleWarningsByAssetId.get(link.assetId) ?? []).some(
+            (warning) => warning.code === warningFilter,
+          ),
+        )
+      : operationalAssetRows;
     if (!query) {
-      return operationalAssetRows;
+      return byWarning;
     }
-    return operationalAssetRows.filter((link) => {
+    return byWarning.filter((link) => {
       const type =
         link.asset.assetType?.name ?? link.asset.assetType?.code ?? "";
       return [link.asset.assetCode, link.asset.name ?? "", type].some((value) =>
         value.toLowerCase().includes(query),
       );
     });
-  }, [operationalAssetRows, assetSearch]);
+  }, [operationalAssetRows, assetSearch, warningFilter, poleWarningsByAssetId]);
 
   const handleAssetSort = useCallback(
     (key: AssetSortKey) => {
@@ -2970,6 +3106,7 @@ function SiteVisitDetailContent({ siteVisitId }: { siteVisitId: string }) {
             <PageHeader
               eyebrow="Operations Detail"
               title={visit ? displayPencawang(visit) : "Site Visit"}
+              subtitle={visit ? savtRouteSubtitle(visit) : undefined}
               chips={
                 <>
                   <Chip tone="neutral">
@@ -3104,6 +3241,14 @@ function SiteVisitDetailContent({ siteVisitId }: { siteVisitId: string }) {
 
                 {visit.surveyScope === "SAVT" ? (
                   <SavtRouteSpansPanel token={session?.token ?? null} siteVisitId={visit.id} />
+                ) : visit.surveyScope === "SAVR" ? (
+                  <SiteVisitMapCard
+                    token={session?.token ?? null}
+                    substationId={visit.substation?.id ?? null}
+                    rows={operationalAssetRows}
+                    inspectionByAssetId={visitInspectionByAssetId}
+                    warningsByAssetId={poleWarningsByAssetId}
+                  />
                 ) : null}
 
                 <div className="grid gap-6">
@@ -3255,6 +3400,16 @@ function SiteVisitDetailContent({ siteVisitId }: { siteVisitId: string }) {
                         )
                       ) : null}
 
+                      {poleWarningsByAssetId.size > 0 ? (
+                        <PoleDataChecksBar
+                          counts={poleWarningCounts}
+                          active={warningFilter}
+                          onToggle={(code) =>
+                            setWarningFilter((current) => (current === code ? null : code))
+                          }
+                        />
+                      ) : null}
+
                       {operationalAssetRows.length > 0 ? (
                         <label className="relative mt-4 block">
                           <span className="sr-only">Search linked assets</span>
@@ -3382,6 +3537,9 @@ function SiteVisitDetailContent({ siteVisitId }: { siteVisitId: string }) {
                                         await updateAssetCode(token, link.assetId, canonical);
                                         await loadVisit(token, false);
                                       }}
+                                    />
+                                    <PoleWarningChips
+                                      warnings={poleWarningsByAssetId.get(link.assetId)}
                                     />
                                   </td>
                                   <td className={`${tableCellClass} whitespace-nowrap`}>
