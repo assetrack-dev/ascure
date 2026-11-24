@@ -54,6 +54,7 @@ import {
   startDefectReportsZip,
 } from "@/lib/report-templates";
 import { createSiteVisit, fetchSiteVisits, fetchSubstations } from "@/lib/site-visits";
+import { savtRouteLabel, visitPlaceLabel } from "@/lib/site-visit-labels";
 import type { AuthSession } from "@/types/auth";
 import type { EnterpriseOptions } from "@/types/enterprise";
 import type { ManagedTeam } from "@/types/users";
@@ -67,6 +68,7 @@ import type {
   SurveyScope,
 } from "@/types/site-visits";
 import {
+  DISPLAY_STATUS_LABELS,
   STANDALONE_SURVEY_SCOPES,
   SURVEY_SCOPE_LABELS,
 } from "@/types/site-visits";
@@ -79,7 +81,8 @@ type SortKey =
   | "progress"
   | "defects"
   | "lastActivity"
-  | "startedAt";
+  | "startedAt"
+  | "days";
 type SortDirection = "asc" | "desc";
 type StatusFilter = "ALL" | DisplayStatus;
 type VisitTypeFilter = "ALL" | SiteVisitType;
@@ -321,6 +324,12 @@ function displayTeam(visit: SiteVisitListItem) {
 }
 
 function displayPencawang(visit: SiteVisitListItem) {
+  // A SAVT route is identified by both ends: "PE A - PE B".
+  const route = savtRouteLabel(visit);
+  if (route) {
+    return route;
+  }
+
   const pencawang = [visit.pencawangCode, visit.pencawangName]
     .map((value) => value?.trim())
     .filter(Boolean)
@@ -337,6 +346,35 @@ function displayPencawang(visit: SiteVisitListItem) {
   }
 
   return "Not recorded";
+}
+
+/** Table label: Pencawang NAME only (SAVR) or From - To (SAVT). */
+function displayPlace(visit: SiteVisitListItem) {
+  return visitPlaceLabel(visit) ?? displayPencawang(visit);
+}
+
+const FINISHED_DISPLAY_STATUSES = new Set<DisplayStatus>(["COMPLETED", "ARCHIVED", "CANCELLED"]);
+
+function startOfLocalDay(date: Date) {
+  return new Date(date.getFullYear(), date.getMonth(), date.getDate()).getTime();
+}
+
+/** Calendar days since the visit started, the start day counting as day 1.
+ *  A finished visit stops counting at its completion date. */
+function visitDayCount(visit: SiteVisitListItem, now: Date) {
+  const start = visit.startedAt ? new Date(visit.startedAt) : null;
+  if (!start || Number.isNaN(start.getTime())) {
+    return null;
+  }
+  const finished = FINISHED_DISPLAY_STATUSES.has(visit.displayStatus);
+  const endValue = finished ? visit.completedAt ?? visit.endedAt ?? visit.updatedAt : null;
+  const end = endValue ? new Date(endValue) : now;
+  const endTime = Number.isNaN(end.getTime()) ? now : end;
+  const days = Math.max(
+    1,
+    Math.round((startOfLocalDay(endTime) - startOfLocalDay(start)) / 86_400_000) + 1,
+  );
+  return { days, finished };
 }
 
 function displayMainhead(visit: SiteVisitListItem) {
@@ -446,8 +484,12 @@ function getSortValue(visit: SiteVisitListItem, sortKey: SortKey) {
     return dateSortValue(visit.startedAt);
   }
 
+  if (sortKey === "days") {
+    return visitDayCount(visit, new Date())?.days ?? -1;
+  }
+
   if (sortKey === "pencawang") {
-    return normalizeSearchText(displayPencawang(visit));
+    return normalizeSearchText(displayPlace(visit));
   }
 
   if (sortKey === "mainhead") {
@@ -490,6 +532,100 @@ function uniqueTeams(visits: SiteVisitListItem[]) {
 }
 
 /** In Review is the DC's queue — brand, not info, so it reads apart from In Progress. */
+/** Hover text for the Pencawang cell: the full label plus the code(s). */
+function placeTooltip(visit: SiteVisitListItem) {
+  const codes =
+    visit.surveyScope === "SAVT"
+      ? [visit.fromPencawang?.code ?? visit.pencawangCode, visit.toPencawang?.code]
+          .filter(Boolean)
+          .join(" -> ")
+      : visit.pencawangCode;
+  return [displayPencawang(visit), codes].filter(Boolean).join("\n");
+}
+
+const STATUS_STRIP_ORDER: DisplayStatus[] = [
+  "NOT_STARTED",
+  "IN_PROGRESS",
+  "NEEDS_AMENDMENT",
+  "IN_REVIEW",
+  "COMPLETED",
+  "ARCHIVED",
+  "CANCELLED",
+];
+
+/** One count per status (only those present), for the CURRENT filters.
+ *  Clicking a count filters the table to it; clicking again clears it. */
+function StatusCountStrip({
+  total,
+  counts,
+  active,
+  onSelect,
+}: {
+  total: number;
+  counts: Map<DisplayStatus, number>;
+  active: StatusFilter;
+  onSelect: (next: StatusFilter) => void;
+}) {
+  const present = STATUS_STRIP_ORDER.filter(
+    (status) => (counts.get(status) ?? 0) > 0 || status === active,
+  );
+  const tile = (selected: boolean) =>
+    `flex min-w-[104px] flex-1 flex-col items-start gap-1 rounded-[var(--radius-control)] border px-3.5 py-2.5 text-left transition sm:flex-none ${
+      selected
+        ? "border-[var(--brand)] bg-[var(--brand-tint)]"
+        : "border-[var(--line)] bg-[var(--panel)] hover:bg-[var(--panel-muted)]"
+    }`;
+  const number = "font-mono text-[20px] font-semibold leading-tight text-[var(--foreground)]";
+  return (
+    <div className="flex flex-wrap gap-2" role="group" aria-label="Visits by status">
+      <button
+        type="button"
+        onClick={() => onSelect("ALL")}
+        aria-pressed={active === "ALL"}
+        className={tile(active === "ALL")}
+      >
+        <span className="text-[11px] font-semibold uppercase tracking-wide text-[var(--muted)]">
+          All
+        </span>
+        <span className={number}>{total}</span>
+      </button>
+      {present.map((status) => (
+        <button
+          key={status}
+          type="button"
+          onClick={() => onSelect(active === status ? "ALL" : status)}
+          aria-pressed={active === status}
+          title={active === status ? "Show every status" : `Show only ${DISPLAY_STATUS_LABELS[status]}`}
+          className={tile(active === status)}
+        >
+          <Chip tone={displayStatusTone(status)} dot>
+            {DISPLAY_STATUS_LABELS[status]}
+          </Chip>
+          <span className={number}>{counts.get(status) ?? 0}</span>
+        </button>
+      ))}
+    </div>
+  );
+}
+
+function DayCountCell({ visit, now }: { visit: SiteVisitListItem; now: Date }) {
+  const count = visitDayCount(visit, now);
+  if (!count) {
+    return <span className="text-[var(--muted-2)]">-</span>;
+  }
+  const started = toDateInputValue(visit.startedAt);
+  return (
+    <div title={`Started ${started}`}>
+      <div className="font-mono font-semibold text-[var(--foreground)]">
+        {count.finished ? `${count.days} d` : `Day ${count.days}`}
+      </div>
+      <div className={tableSublineClass}>
+        {count.finished ? "total" : `since ${started.slice(5)}`}
+      </div>
+    </div>
+  );
+}
+
 function displayStatusTone(displayStatus: DisplayStatus): Tone {
   if (displayStatus === "IN_PROGRESS") return "info";
   if (displayStatus === "NEEDS_AMENDMENT") return "warning";
@@ -558,7 +694,7 @@ function SortButton({
     <button
       type="button"
       onClick={() => onSort(sortKey)}
-      className={`inline-flex items-center gap-1 text-left transition hover:text-[var(--foreground)] ${
+      className={`relative inline-flex items-center gap-1 text-left transition hover:text-[var(--foreground)] ${
         isActive ? "text-[var(--foreground)]" : ""
       }`}
     >
@@ -1287,7 +1423,9 @@ function SiteVisitsContent() {
     teamFilter,
   ]);
 
-  const filteredVisits = useMemo(() => {
+  // Every filter EXCEPT status: the status counts are taken from this set, so
+  // they follow the Mainhead / team / date / ... filters (owner 2026-11-24).
+  const scopedVisits = useMemo(() => {
     const normalizedSearch = normalizeSearchText(search);
     const normalizedMember = normalizeSearchText(memberFilter);
 
@@ -1297,6 +1435,8 @@ function SiteVisitsContent() {
         !normalizedSearch ||
         [
           displayPencawang(visit),
+          visit.pencawangCode,
+          visit.routeCode,
           displayMainhead(visit),
           visit.functionalLocation,
           displayTeam(visit),
@@ -1321,8 +1461,6 @@ function SiteVisitsContent() {
             normalizedMember,
           ),
         );
-      const matchesStatus =
-        statusFilter === "ALL" || visit.displayStatus === statusFilter;
       const matchesVisitType =
         visitTypeFilter === "ALL" || visit.visitType === visitTypeFilter;
       const matchesOperationalDomain =
@@ -1339,7 +1477,6 @@ function SiteVisitsContent() {
         matchesPencawang &&
         matchesTeam &&
         matchesMember &&
-        matchesStatus &&
         matchesVisitType &&
         matchesOperationalDomain &&
         matchesAssetType &&
@@ -1356,11 +1493,26 @@ function SiteVisitsContent() {
     pencawangFilter,
     search,
     startDate,
-    statusFilter,
     teamFilter,
     visitTypeFilter,
     visits,
   ]);
+
+  const statusCounts = useMemo(() => {
+    const counts = new Map<DisplayStatus, number>();
+    for (const visit of scopedVisits) {
+      counts.set(visit.displayStatus, (counts.get(visit.displayStatus) ?? 0) + 1);
+    }
+    return counts;
+  }, [scopedVisits]);
+
+  const filteredVisits = useMemo(
+    () =>
+      statusFilter === "ALL"
+        ? scopedVisits
+        : scopedVisits.filter((visit) => visit.displayStatus === statusFilter),
+    [scopedVisits, statusFilter],
+  );
 
   const sortedVisits = useMemo(() => {
     return [...filteredVisits].sort((left, right) => {
@@ -1402,19 +1554,19 @@ function SiteVisitsContent() {
   const batchRunning =
     batchItems !== null &&
     batchItems.some((item) => !isTerminalBatchPhase(item.phase));
-  const activeVisitCount = visits.filter((visit) =>
+  // KPIs follow the filters too (all but status - the status strip covers it).
+  const activeVisitCount = scopedVisits.filter((visit) =>
     ["ACTIVE", "OPEN", "IN_PROGRESS"].includes(visit.status),
   ).length;
-  const completedVisitCount = visits.filter(
-    (visit) => visit.displayStatus === "COMPLETED",
-  ).length;
+  const completedVisitCount = statusCounts.get("COMPLETED") ?? 0;
   const averageCompletion =
-    visits.length === 0
+    scopedVisits.length === 0
       ? 0
       : Math.round(
-          visits.reduce((total, visit) => total + visit.completionPercentage, 0) /
-            visits.length,
+          scopedVisits.reduce((total, visit) => total + visit.completionPercentage, 0) /
+            scopedVisits.length,
         );
+  const nowForDays = new Date();
 
   function handleSort(nextSortKey: SortKey) {
     if (nextSortKey === sortKey) {
@@ -1599,7 +1751,7 @@ function SiteVisitsContent() {
                     value={activeVisitCount}
                     icon={Activity}
                     tone="brand"
-                    context={`of ${visits.length} tracked`}
+                    context={`of ${scopedVisits.length} tracked`}
                   />
                   <KpiCard
                     label="Completion"
@@ -1612,9 +1764,16 @@ function SiteVisitsContent() {
                     value={completedVisitCount}
                     icon={ShieldCheck}
                     tone="success"
-                    context={`of ${visits.length} tracked`}
+                    context={`of ${scopedVisits.length} tracked`}
                   />
                 </div>
+
+                <StatusCountStrip
+                  total={scopedVisits.length}
+                  counts={statusCounts}
+                  active={statusFilter}
+                  onSelect={setStatusFilter}
+                />
 
                 <Card padded={false}>
                   <div className="border-b border-[var(--line2)] p-[18px]">
@@ -1877,12 +2036,13 @@ function SiteVisitsContent() {
                       <colgroup>
                         {canBatchReport ? <col className="w-[4%]" /> : null}
                         <col className="w-[11%]" />
-                        <col className="w-[18%]" />
-                        <col className="w-[12%]" />
+                        <col className="w-[19%]" />
                         <col className="w-[11%]" />
-                        <col className="w-[18%]" />
+                        <col className="w-[11%]" />
+                        <col className="w-[15%]" />
+                        <col className="w-[8%]" />
+                        <col className="w-[9%]" />
                         <col className="w-[12%]" />
-                        <col className="w-[14%]" />
                       </colgroup>
                       <thead>
                         <tr className={`border-b border-[var(--line)] ${tableHeadClass}`}>
@@ -1964,6 +2124,15 @@ function SiteVisitsContent() {
                           </th>
                           <th className={tableHeadCellClass}>
                             <SortButton
+                              label="Days"
+                              sortKey="days"
+                              activeSortKey={sortKey}
+                              direction={sortDirection}
+                              onSort={handleSort}
+                            />
+                          </th>
+                          <th className={tableHeadCellClass}>
+                            <SortButton
                               label="Last Activity"
                               sortKey="lastActivity"
                               activeSortKey={sortKey}
@@ -2014,12 +2183,17 @@ function SiteVisitsContent() {
                             <td className={tableCellClass}>
                               <div className="min-w-0">
                                 <div
-                                  className="truncate font-semibold text-[var(--foreground)]"
-                                  title={displayPencawang(visit)}
+                                  className="line-clamp-2 break-words font-semibold text-[var(--foreground)]"
+                                  title={placeTooltip(visit)}
                                 >
-                                  {displayPencawang(visit)}
+                                  {displayPlace(visit)}
                                 </div>
                                 <div className="mt-1 flex flex-wrap gap-x-2 gap-y-1 text-[11.5px] text-[var(--muted-2)]">
+                                  {visit.surveyScope === "SAVT" ? (
+                                    <span className="font-semibold text-[var(--muted)]">
+                                      SAVT{visit.routeCode ? ` · ${visit.routeCode}` : ""}
+                                    </span>
+                                  ) : null}
                                   <span>
                                     {formatEnum(visit.visitType)} / Cycle{" "}
                                     {visit.cycleNumber ?? "N/A"}
@@ -2054,6 +2228,9 @@ function SiteVisitsContent() {
                             </td>
                             <td className={tableCellClass}>
                               <DefectChip count={visit.defectsFound} />
+                            </td>
+                            <td className={tableCellClass}>
+                              <DayCountCell visit={visit} now={nowForDays} />
                             </td>
                             <td className={tableCellClass}>
                               <ActivityStatus date={visit.lastActivityAt} />
