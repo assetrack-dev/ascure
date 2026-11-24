@@ -426,6 +426,10 @@ function normalizeSiteVisit(rawVisit: unknown, index: number): SiteVisitListItem
       firstString(record, ["functionalLocation"]) ?? substation?.location ?? null,
     team: normalizeTeam(record.team),
     substation,
+    // SAVT route ends + KOD TIANG (null on SAVR) — the route title/label.
+    fromPencawang: normalizeSubstation(record.fromPencawang),
+    toPencawang: normalizeSubstation(record.toPencawang),
+    routeCode: firstString(record, ["routeCode"]),
     createdBy: normalizeUser(record.createdBy),
     teamMembers: normalizeTeamMembers(record),
     startedAt,

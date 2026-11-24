@@ -1,5 +1,15 @@
-import { Body, Controller, Get, Param, Patch, Post, UseGuards } from '@nestjs/common';
-import { IsUUID } from 'class-validator';
+import {
+  BadRequestException,
+  Body,
+  Controller,
+  Get,
+  Param,
+  Patch,
+  Post,
+  Query,
+  UseGuards,
+} from '@nestjs/common';
+import { isUUID, IsUUID } from 'class-validator';
 import { CurrentUser } from '../common/decorators/current-user.decorator';
 import { JwtAuthGuard } from '../common/guards/jwt-auth.guard';
 import { RequestUser } from '../common/interfaces/request-user.interface';
@@ -31,6 +41,45 @@ class TieEdgeIdParamDto {
 @Controller('network')
 export class NetworkController {
   constructor(private readonly networkService: NetworkService) {}
+
+  /** GET /api/v1/network/areas — Mainheads and their Pencawang that hold a
+   *  graph: the area picker for viewing many Pencawang on one map. */
+  @Get('areas')
+  getNetworkAreas(@CurrentUser() user: RequestUser) {
+    return this.networkService.getNetworkAreas(user);
+  }
+
+  /** GET /api/v1/network/area?mainheadId=…&substationIds=a,b&excludeIds=c —
+   *  several Pencawang on one graph: a whole Mainhead (its Pencawang that hold a
+   *  graph) plus/minus hand-picked ones, with every tie touching the set. The
+   *  Mainhead travels as ONE id so a 200-Pencawang area never overflows the
+   *  proxy's request-line limit. */
+  @Get('area')
+  getAreaNetwork(
+    @CurrentUser() user: RequestUser,
+    @Query('mainheadId') mainheadId?: string,
+    @Query('substationIds') substationIds?: string,
+    @Query('excludeIds') excludeIds?: string,
+  ) {
+    const parseIds = (value: string | undefined, name: string) => {
+      const ids = (value ?? '')
+        .split(',')
+        .map((id) => id.trim())
+        .filter(Boolean);
+      if (ids.some((id) => !isUUID(id))) {
+        throw new BadRequestException(`${name} must be a comma-separated list of ids.`);
+      }
+      return ids;
+    };
+    if (mainheadId && !isUUID(mainheadId)) {
+      throw new BadRequestException('mainheadId must be an id.');
+    }
+    return this.networkService.getAreaNetwork(user, {
+      mainheadId: mainheadId || null,
+      substationIds: parseIds(substationIds, 'substationIds'),
+      excludeIds: parseIds(excludeIds, 'excludeIds'),
+    });
+  }
 
   /** GET /api/v1/network/substations/:substationId — the Pencawang's graph. */
   @Get('substations/:substationId')
