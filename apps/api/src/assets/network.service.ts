@@ -16,6 +16,7 @@ import {
 import { PrismaService } from '../prisma/prisma.service';
 import { RequestUser } from '../common/interfaces/request-user.interface';
 import { feederLineCode, renderNoTiangRondaan } from '../common/rondaan';
+import { expectedParentKeyChain, parsePoleCode } from '@ascure/shared-utils';
 import { CreateTieEdgeDto } from './dto/create-tie-edge.dto';
 
 const MEMBERSHIP_SELECT = {
@@ -29,6 +30,10 @@ const MEMBERSHIP_SELECT = {
 // the same tables (a From-Pencawang owns both kinds) but are a different
 // domain — always filter memberships to RONDAAN feeders here or SAVT poles
 // leak into the Pencawang graph, its isolation math, and the RONDAAN lint.
+/** Most Pencawang one area-network request may load (a big Mainhead holds
+ *  ~200; a few hundred poles each keeps the payload a few MB). */
+const AREA_MAX_SUBSTATIONS = 250;
+
 const RONDAAN_MEMBERSHIPS = {
   where: { feeder: { kind: FeederKind.RONDAAN } },
   select: MEMBERSHIP_SELECT,
@@ -113,20 +118,240 @@ export class NetworkService {
       throw new NotFoundException('Substation not found.');
     }
 
-    const [feeders, assets, tieEdges] = await Promise.all([
+    const [graph, tieEdges] = await Promise.all([
+      this.loadGraph([substationId]),
+      this.prisma.networkTieEdge.findMany({
+        where: { tenantId: user.tenantId, fromAsset: { substationId } },
+        select: { id: true, fromAssetId: true, toAssetId: true, kind: true, switchState: true },
+      }),
+    ]);
+
+    return {
+      substation,
+      feeders: graph.feeders,
+      poles: graph.poles,
+      edges: {
+        radial: graph.radial,
+        tie: tieEdges.map((edge) => ({
+          id: edge.id,
+          from: edge.fromAssetId,
+          to: edge.toAssetId,
+          kind: edge.kind,
+          switchState: edge.switchState,
+        })),
+      },
+    };
+  }
+
+  /**
+   * The Network page's AREA picker (owner ask 2026-11-24): every Mainhead with
+   * the Pencawang under it that hold a RONDAAN graph, so the office can load a
+   * whole Mainhead (or any set of Pencawang) on one map to check continuity
+   * and rerouting. Pencawang with no Mainhead come back under `unassigned`.
+   */
+  async getNetworkAreas(user: RequestUser) {
+    const substations = await this.prisma.substation.findMany({
+      where: {
+        tenantId: user.tenantId,
+        isActive: true,
+        assets: { some: { feederMemberships: { some: { feeder: { kind: FeederKind.RONDAAN } } } } },
+      },
+      orderBy: [{ name: 'asc' }],
+      select: {
+        id: true,
+        code: true,
+        name: true,
+        mainhead: { select: { id: true, code: true, name: true } },
+        _count: {
+          select: {
+            assets: {
+              where: { feederMemberships: { some: { feeder: { kind: FeederKind.RONDAAN } } } },
+            },
+          },
+        },
+      },
+    });
+
+    const byMainhead = new Map<
+      string,
+      {
+        id: string;
+        code: string | null;
+        name: string;
+        substations: Array<{ id: string; code: string; name: string; poleCount: number }>;
+      }
+    >();
+    const unassigned: Array<{ id: string; code: string; name: string; poleCount: number }> = [];
+    for (const substation of substations) {
+      const row = {
+        id: substation.id,
+        code: substation.code,
+        name: substation.name,
+        poleCount: substation._count.assets,
+      };
+      if (!substation.mainhead) {
+        unassigned.push(row);
+        continue;
+      }
+      let group = byMainhead.get(substation.mainhead.id);
+      if (!group) {
+        group = { ...substation.mainhead, substations: [] };
+        byMainhead.set(substation.mainhead.id, group);
+      }
+      group.substations.push(row);
+    }
+
+    return {
+      maxSubstations: AREA_MAX_SUBSTATIONS,
+      mainheads: [...byMainhead.values()].sort((a, b) => a.name.localeCompare(b.name)),
+      unassigned,
+    };
+  }
+
+  /**
+   * Several Pencawang on ONE graph (a hand-picked set or a whole Mainhead): the
+   * same poles / radial spans as the single-Pencawang graph, every pole and
+   * feeder tagged with its Pencawang, plus EVERY tie-edge touching the set —
+   * ties into a Pencawang outside the set come with that far pole in
+   * `externalPoles`, so the map still shows where the area connects out.
+   */
+  async getAreaNetwork(
+    user: RequestUser,
+    selection: { mainheadId: string | null; substationIds: string[]; excludeIds: string[] },
+  ) {
+    const fromMainhead = selection.mainheadId
+      ? await this.prisma.substation.findMany({
+          where: {
+            tenantId: user.tenantId,
+            mainheadId: selection.mainheadId,
+            isActive: true,
+            assets: {
+              some: { feederMemberships: { some: { feeder: { kind: FeederKind.RONDAAN } } } },
+            },
+          },
+          select: { id: true },
+        })
+      : [];
+    const excluded = new Set(selection.excludeIds);
+    const ids = [
+      ...new Set([...fromMainhead.map((row) => row.id), ...selection.substationIds]),
+    ].filter((id) => !excluded.has(id));
+    if (ids.length === 0) {
+      throw new BadRequestException('Pick at least one Pencawang.');
+    }
+    if (ids.length > AREA_MAX_SUBSTATIONS) {
+      throw new BadRequestException(
+        `Up to ${AREA_MAX_SUBSTATIONS} Pencawang at a time — pick fewer.`,
+      );
+    }
+    const substations = await this.prisma.substation.findMany({
+      where: { id: { in: ids }, tenantId: user.tenantId },
+      select: {
+        id: true,
+        code: true,
+        name: true,
+        mainhead: { select: { id: true, name: true } },
+      },
+      orderBy: [{ name: 'asc' }],
+    });
+    if (substations.length !== ids.length) {
+      throw new NotFoundException('One or more Pencawang were not found.');
+    }
+
+    const [graph, tieEdges] = await Promise.all([
+      this.loadGraph(ids),
+      this.prisma.networkTieEdge.findMany({
+        where: {
+          tenantId: user.tenantId,
+          OR: [
+            { fromAsset: { substationId: { in: ids } } },
+            { toAsset: { substationId: { in: ids } } },
+          ],
+        },
+        select: {
+          id: true,
+          fromAssetId: true,
+          toAssetId: true,
+          kind: true,
+          switchState: true,
+          fromAsset: { select: { substationId: true } },
+          toAsset: { select: { substationId: true } },
+        },
+      }),
+    ]);
+
+    const poleIds = new Set(graph.poles.map((pole) => pole.id));
+    const externalIds = [
+      ...new Set(
+        tieEdges.flatMap((edge) =>
+          [edge.fromAssetId, edge.toAssetId].filter((id) => !poleIds.has(id)),
+        ),
+      ),
+    ];
+    const externalAssets = externalIds.length
+      ? await this.prisma.asset.findMany({
+          where: { id: { in: externalIds }, tenantId: user.tenantId },
+          select: {
+            id: true,
+            assetCode: true,
+            latitude: true,
+            longitude: true,
+            substation: { select: { id: true, code: true, name: true } },
+            feederMemberships: RONDAAN_MEMBERSHIPS,
+          },
+        })
+      : [];
+
+    return {
+      substations: substations.map((substation) => ({
+        id: substation.id,
+        code: substation.code,
+        name: substation.name,
+        mainhead: substation.mainhead,
+      })),
+      feeders: graph.feeders,
+      poles: graph.poles,
+      externalPoles: externalAssets.map((asset) => ({
+        id: asset.id,
+        noTiangRondaan: renderNoTiangRondaan(asset.feederMemberships) ?? asset.assetCode,
+        latitude: asset.latitude,
+        longitude: asset.longitude,
+        substation: asset.substation,
+      })),
+      edges: {
+        radial: graph.radial,
+        tie: tieEdges.map((edge) => ({
+          id: edge.id,
+          from: edge.fromAssetId,
+          to: edge.toAssetId,
+          kind: edge.kind,
+          switchState: edge.switchState,
+          crossPencawang: edge.fromAsset.substationId !== edge.toAsset.substationId,
+        })),
+      },
+    };
+  }
+
+  /**
+   * Feeders, poles and radial spans for one or more Pencawang. Every pole and
+   * feeder carries its `substationId` so an area view can tell them apart.
+   */
+  private async loadGraph(substationIds: string[]) {
+    const [feeders, assets] = await Promise.all([
       this.prisma.feeder.findMany({
-        where: { substationId, kind: FeederKind.RONDAAN },
+        where: { substationId: { in: substationIds }, kind: FeederKind.RONDAAN },
         select: {
           id: true,
           code: true,
           originKind: true,
           originNumber: true,
           name: true,
+          substationId: true,
         },
         orderBy: [{ code: 'asc' }, { originKind: 'asc' }, { originNumber: 'asc' }],
       }),
       this.prisma.asset.findMany({
-        where: { substationId },
+        where: { substationId: { in: substationIds } },
         select: {
           id: true,
           assetCode: true,
@@ -134,12 +359,9 @@ export class NetworkService {
           latitude: true,
           longitude: true,
           fedFromAssetId: true,
+          substationId: true,
           feederMemberships: RONDAAN_MEMBERSHIPS,
         },
-      }),
-      this.prisma.networkTieEdge.findMany({
-        where: { tenantId: user.tenantId, fromAsset: { substationId } },
-        select: { id: true, fromAssetId: true, toAssetId: true, kind: true, switchState: true },
       }),
     ]);
 
@@ -147,6 +369,7 @@ export class NetworkService {
       .filter((asset) => asset.feederMemberships.length > 0)
       .map((asset) => ({
         id: asset.id,
+        substationId: asset.substationId,
         noTiangRondaan: renderNoTiangRondaan(asset.feederMemberships) ?? asset.assetCode,
         noTiangLama: asset.noTiangLama,
         latitude: asset.latitude,
@@ -161,36 +384,71 @@ export class NetworkService {
     // multi-feeder pole yields one edge per feeder (the single Asset.fedFromAssetId
     // could only express one — which collapsed every shared run onto the
     // alphabetically-first feeder). Each edge carries its feeder LINE token.
+    //
+    // An edge is INFERRED when the parent is not the pole's immediate grammar
+    // parent: the poles in between were never recorded on this line (e.g.
+    // "FP1 A 47/1" hangs from "FP1 A 43" because 44-47 are missing), so the
+    // straight line is not a real span. The page draws those dashed and lists
+    // the missing numbers — they were drawn as solid fans before (owner
+    // report 2026-11-24, PE KAMPUNG GELUGOR). Keys are per Pencawang: "A 1"
+    // exists in every one of them.
+    const assetIdByKey = new Map<string, string>();
+    const parsedByMembership = new Map<string, ReturnType<typeof parsePoleCode>[number]>();
+    for (const asset of assets) {
+      for (const m of asset.feederMemberships) {
+        const composed = `${feederLineCode(m.feeder)} ${m.sequenceIndex}${m.branchSuffix}`;
+        const [parsed] = parsePoleCode(composed).filter((entry) => entry.isValid);
+        if (!parsed) continue;
+        parsedByMembership.set(`${asset.id}|${composed}`, parsed);
+        const key = `${asset.substationId}|${parsed.normalizedKey}`;
+        if (!assetIdByKey.has(key)) {
+          assetIdByKey.set(key, asset.id);
+        }
+      }
+    }
     const radial = assets.flatMap((asset) =>
       asset.feederMemberships
         .filter((m) => m.fedFromAssetId && poleIds.has(m.fedFromAssetId as string))
-        .map((m) => ({
-          from: m.fedFromAssetId as string,
-          to: asset.id,
-          feeder: feederLineCode(m.feeder),
-        })),
+        .map((m) => {
+          const feeder = feederLineCode(m.feeder);
+          const parsed = parsedByMembership.get(
+            `${asset.id}|${feeder} ${m.sequenceIndex}${m.branchSuffix}`,
+          );
+          let missing: string[] = [];
+          if (parsed) {
+            const chain = expectedParentKeyChain(parsed);
+            const parentIndex = chain.findIndex(
+              (key) => assetIdByKey.get(`${asset.substationId}|${key}`) === m.fedFromAssetId,
+            );
+            missing = parentIndex > 0 ? chain.slice(0, parentIndex) : [];
+          }
+          return {
+            from: m.fedFromAssetId as string,
+            to: asset.id,
+            feeder,
+            ...(missing.length > 0
+              ? {
+                  inferred: true,
+                  missingCount: missing.length,
+                  // Nearest first; a long jump keeps only a few for the label.
+                  missing: missing.slice(0, 6),
+                }
+              : {}),
+          };
+        }),
     );
 
     return {
-      substation,
       // The API speaks LINE tokens: the code the admin renders is "FP1 A" for
       // an origin line — the bare column value stays internal.
       feeders: feeders.map((feeder) => ({
         id: feeder.id,
         code: feederLineCode(feeder),
         name: feeder.name,
+        substationId: feeder.substationId,
       })),
       poles,
-      edges: {
-        radial,
-        tie: tieEdges.map((edge) => ({
-          id: edge.id,
-          from: edge.fromAssetId,
-          to: edge.toAssetId,
-          kind: edge.kind,
-          switchState: edge.switchState,
-        })),
-      },
+      radial,
     };
   }
 

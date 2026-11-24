@@ -18,6 +18,7 @@ import {
   X,
   Zap,
   ZapOff,
+  Layers,
 } from "lucide-react";
 import { AppShell } from "@/components/app-shell";
 import { AuthGuard } from "@/components/auth-guard";
@@ -30,7 +31,9 @@ import {
 import { downloadSchematicPdf, fetchReportSubstations } from "@/lib/reports";
 import {
   createTieEdge,
+  distanceMetres,
   fetchFeederIsolation,
+  LONG_SPAN_METRES,
   fetchRouteDrawing,
   fetchSubstationNetwork,
   setTieEdgeState,
@@ -40,6 +43,7 @@ import {
   type SubstationNetwork,
 } from "@/lib/network";
 import { RouteDrawingView } from "@/components/route-drawing";
+import { NetworkAreaView } from "@/components/network-area-view";
 import type { AuthSession } from "@/types/auth";
 import type { ReportSubstation } from "@/types/reports";
 
@@ -201,6 +205,95 @@ function PencawangSearchSelect({
   );
 }
 
+/** Side-panel list of spans that need a look; clicking one zooms the map. */
+function SpansToCheckCard({
+  gaps,
+  long,
+  labelOf,
+  onPick,
+}: {
+  gaps: RadialEdge[];
+  long: Array<{ edge: RadialEdge; metres: number }>;
+  labelOf: (id: string) => string;
+  onPick: (edge: RadialEdge) => void;
+}) {
+  const [tab, setTab] = useState<"gaps" | "long">(gaps.length > 0 || long.length === 0 ? "gaps" : "long");
+  const total = gaps.length + long.length;
+  const rowClass =
+    "w-full rounded-md px-2 py-1.5 text-left text-sm text-slate-700 transition hover:bg-[var(--panel-muted)]";
+  return (
+    <div className="rounded-xl border border-[var(--line)] bg-[var(--panel)] p-4 shadow-[var(--shadow-card)]">
+      <p className="text-xs font-semibold uppercase text-slate-500">
+        Spans to check {total > 0 ? `(${total})` : ""}
+      </p>
+      {total === 0 ? (
+        <p className="mt-2 text-sm text-[var(--muted)]">
+          None — every span joins consecutive pole numbers and none is over {LONG_SPAN_METRES} m.
+        </p>
+      ) : (
+        <>
+          <div className="mt-2 flex gap-1 rounded-md border border-[var(--line)] p-0.5 text-xs font-semibold">
+            {(
+              [
+                ["gaps", `Missing poles (${gaps.length})`],
+                ["long", `Long (${long.length})`],
+              ] as const
+            ).map(([value, label]) => (
+              <button
+                key={value}
+                type="button"
+                onClick={() => setTab(value)}
+                className={`flex-1 rounded px-2 py-1 ${
+                  tab === value ? "bg-[var(--brand)] text-[var(--on-brand)]" : "text-slate-600"
+                }`}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+          <p className="mt-2 text-xs text-[var(--muted)]">
+            {tab === "gaps"
+              ? "Drawn dashed: the poles in between were not recorded on this line, so the pole hangs from the nearest recorded one. Usually a missing pole or a mistyped number."
+              : `Surveyed spans longer than ${LONG_SPAN_METRES} m — check the GPS fix or the numbering.`}
+          </p>
+          <ul className="mt-2 max-h-72 space-y-0.5 overflow-y-auto">
+            {tab === "gaps"
+              ? gaps.map((edge) => (
+                  <li key={`${edge.from}->${edge.to}`}>
+                    <button type="button" onClick={() => onPick(edge)} className={rowClass}>
+                      <span className="font-mono font-semibold">
+                        {labelOf(edge.from)} → {labelOf(edge.to)}
+                      </span>
+                      <span className="block text-xs text-[var(--muted)]">
+                        {edge.missingCount} missing
+                        {edge.missing && edge.missing.length > 0
+                          ? `: ${edge.missing.slice(0, 3).join(", ")}${
+                              (edge.missingCount ?? 0) > 3 ? ", …" : ""
+                            }`
+                          : ""}
+                      </span>
+                    </button>
+                  </li>
+                ))
+              : long.map(({ edge, metres }) => (
+                  <li key={`${edge.from}->${edge.to}`}>
+                    <button type="button" onClick={() => onPick(edge)} className={rowClass}>
+                      <span className="font-mono font-semibold">
+                        {labelOf(edge.from)} → {labelOf(edge.to)}
+                      </span>
+                      <span className="block text-xs text-[var(--muted)]">
+                        {metres >= 1000 ? `${(metres / 1000).toFixed(2)} km` : `${Math.round(metres)} m`}
+                      </span>
+                    </button>
+                  </li>
+                ))}
+          </ul>
+        </>
+      )}
+    </div>
+  );
+}
+
 function NetworkContent() {
   const router = useRouter();
   const [session, setSession] = useState<AuthSession | null>(null);
@@ -218,6 +311,9 @@ function NetworkContent() {
   const [isLoadingNetwork, setIsLoadingNetwork] = useState(false);
   const [error, setError] = useState("");
   const [view, setView] = useState<"schematic" | "map" | "route">("schematic");
+  // One Pencawang (schematic / map / drawing) or an AREA: a whole Mainhead and/or
+  // several Pencawang on one map for continuity + rerouting (owner 2026-11-24).
+  const [scope, setScope] = useState<"single" | "area">("single");
   // More room for the stage: hide the side panel (remembered per browser) and/or
   // go browser full screen (header dropped, Esc to leave).
   const [panelHidden, setPanelHidden] = useState(false);
@@ -547,6 +643,56 @@ function NetworkContent() {
     [network],
   );
 
+  // Spans that need a look (owner report 2026-11-24): stand-in lines across
+  // unrecorded pole numbers, and surveyed spans longer than LONG_SPAN_METRES.
+  const [focusEdge, setFocusEdge] = useState<RadialEdge | null>(null);
+  const spansToCheck = useMemo(() => {
+    if (!network) {
+      return { gaps: [] as RadialEdge[], long: [] as Array<{ edge: RadialEdge; metres: number }> };
+    }
+    const poleById = new Map(network.poles.map((pole) => [pole.id, pole]));
+    const seen = new Set<string>();
+    const gaps: RadialEdge[] = [];
+    const long: Array<{ edge: RadialEdge; metres: number }> = [];
+    for (const edge of network.edges.radial) {
+      const key = `${edge.from}->${edge.to}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      if (edge.inferred) {
+        gaps.push(edge);
+        continue;
+      }
+      const a = poleById.get(edge.from);
+      const b = poleById.get(edge.to);
+      if (a?.latitude == null || a.longitude == null || b?.latitude == null || b.longitude == null) {
+        continue;
+      }
+      const metres = distanceMetres(
+        { latitude: a.latitude, longitude: a.longitude },
+        { latitude: b.latitude, longitude: b.longitude },
+      );
+      if (metres > LONG_SPAN_METRES) {
+        long.push({ edge, metres });
+      }
+    }
+    gaps.sort((x, y) => (y.missingCount ?? 0) - (x.missingCount ?? 0));
+    long.sort((x, y) => y.metres - x.metres);
+    return { gaps, long };
+  }, [network]);
+  // "C" next to "FP1 C": usually the same line with the FP prefix missed on
+  // some poles — they are drawn as two separate feeders.
+  const prefixMismatches = useMemo(() => {
+    const codes = new Set(network?.feeders.map((feeder) => feeder.code) ?? []);
+    const pairs: Array<[string, string]> = [];
+    for (const code of codes) {
+      const match = /^(?:FP|TX|LV)\d+ (.+)$/.exec(code);
+      if (match && codes.has(match[1])) {
+        pairs.push([match[1], code]);
+      }
+    }
+    return pairs;
+  }, [network]);
+
   return (
     <AppShell user={session?.user ?? null} onLogout={handleLogout}>
       {/* Viewport-height workspace (lg+): the header/controls stay compact and
@@ -578,7 +724,7 @@ function NetworkContent() {
               </p>
             </div>
             <div className="flex flex-wrap gap-2">
-              {canReport && network ? (
+              {canReport && network && scope === "single" ? (
                 <>
                   <button
                     type="button"
@@ -612,15 +758,17 @@ function NetworkContent() {
                   </button>
                 </>
               ) : null}
-              <button
-                type="button"
-                onClick={() => (selectedId ? loadNetwork(selectedId) : undefined)}
-                disabled={!selectedId || isLoadingNetwork}
-                className={secondaryButtonClassName}
-              >
-                <RefreshCw size={16} className={isLoadingNetwork ? "animate-spin" : ""} />
-                Refresh
-              </button>
+              {scope === "single" ? (
+                <button
+                  type="button"
+                  onClick={() => (selectedId ? loadNetwork(selectedId) : undefined)}
+                  disabled={!selectedId || isLoadingNetwork}
+                  className={secondaryButtonClassName}
+                >
+                  <RefreshCw size={16} className={isLoadingNetwork ? "animate-spin" : ""} />
+                  Refresh
+                </button>
+              ) : null}
             </div>
           </div>
 
@@ -630,6 +778,32 @@ function NetworkContent() {
             </div>
           ) : null}
 
+          <div className="mt-3 inline-flex shrink-0 items-center gap-0.5 self-start rounded-md border border-slate-300 bg-white p-0.5 shadow-[var(--shadow-soft)]">
+            <button
+              type="button"
+              onClick={() => setScope("single")}
+              className={viewTabClass(scope === "single")}
+            >
+              One Pencawang
+            </button>
+            <button
+              type="button"
+              onClick={() => setScope("area")}
+              className={viewTabClass(scope === "area")}
+              title="A whole Mainhead or several Pencawang on one map — continuity and rerouting"
+            >
+              <Layers size={15} /> Mainhead / several Pencawang
+            </button>
+          </div>
+
+          {scope === "area" && session?.token ? (
+            <NetworkAreaView
+              token={session.token}
+              canMutate={session.user?.role !== "VIEWER" && session.user?.role !== "CLIENT"}
+              onUnauthorized={handleLogout}
+            />
+          ) : (
+          <>
           {/* One compact controls row — selector + view tabs — so the stage
               below gets the rest of the viewport. */}
           <div className="mt-3 flex shrink-0 flex-wrap items-end gap-3">
@@ -727,6 +901,7 @@ function NetworkContent() {
                     deEnergizedIds={deEnergizedIds}
                     backfeedEdgeIds={backfeedEdgeIds}
                     colorForFeeder={(code) => feederColor(code, network.feeders)}
+                    focusEdge={focusEdge}
                   />
                 ) : view === "route" ? (
                   routeDrawing ? (
@@ -772,6 +947,8 @@ function NetworkContent() {
                               : "#94A3B8"
                           }
                           strokeWidth={2}
+                          strokeDasharray={edge.inferred ? "3 5" : undefined}
+                          opacity={edge.inferred ? 0.7 : 1}
                         />
                       );
                     })}
@@ -872,7 +1049,26 @@ function NetworkContent() {
                     <span>{network.edges.radial.length} spans</span>
                     <span>{network.edges.tie.length} NOP ties</span>
                   </div>
+                  {prefixMismatches.length > 0 ? (
+                    <p className="mt-3 rounded-md border border-[var(--warning-border)] bg-[var(--warning-bg)] px-2.5 py-2 text-xs text-[var(--warning-text)]">
+                      {prefixMismatches
+                        .map(([bare, prefixed]) => `"${bare}" and "${prefixed}"`)
+                        .join(", ")}{" "}
+                      are drawn as separate lines. If they are the same line, the FP/TX
+                      prefix was missed on some poles — fix the NO TIANG RONDAAN.
+                    </p>
+                  ) : null}
                 </div>
+
+                <SpansToCheckCard
+                  gaps={spansToCheck.gaps}
+                  long={spansToCheck.long}
+                  labelOf={(id) => poleLabelById.get(id) ?? "?"}
+                  onPick={(edge) => {
+                    setView("map");
+                    setFocusEdge({ ...edge });
+                  }}
+                />
 
                 <div className="rounded-xl border border-[var(--line)] bg-[var(--panel)] p-4 shadow-[var(--shadow-card)]">
                   <p className="text-xs font-semibold uppercase text-slate-500">NOP ties</p>
@@ -989,6 +1185,8 @@ function NetworkContent() {
             <p className="mt-6 text-sm text-[var(--muted)]">Loading network…</p>
           ) : selectedId ? null : (
             <p className="mt-6 text-sm text-[var(--muted)]">Select a Pencawang to view its network.</p>
+          )}
+          </>
           )}
         </div>
       </main>
