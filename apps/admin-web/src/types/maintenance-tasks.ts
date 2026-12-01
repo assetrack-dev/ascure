@@ -145,10 +145,14 @@ export interface MaintenanceOverview {
 /** Plan §21 (R7): which status's date a report by date uses. */
 export type ReportPeriodStatus = "VERIFIED" | "COMPLETED" | "BOTH";
 
+/** Owner 2026-12-01: which date the period is about — done on site, or TNB sign-off. */
+export type ReportPeriodDateBy = "COMPLETED" | "VERIFIED";
+
 export interface ReportPeriodOptions {
   from: string;
   to: string;
   status: ReportPeriodStatus;
+  dateBy?: ReportPeriodDateBy;
   organizationId?: string;
   teamId?: string;
   category?: string;
@@ -157,6 +161,7 @@ export interface ReportPeriodOptions {
 /** GET /maintenance-tasks/report-period. */
 export interface ReportPeriod {
   status: ReportPeriodStatus;
+  dateBy?: ReportPeriodDateBy;
   from: string;
   to: string;
   pencawang: number;
@@ -206,4 +211,47 @@ export interface TnbPerformance {
   from: string;
   to: string;
   companies: Array<{ company: { id: string; name: string }; total: PerformanceLane; lanes: PerformanceLane[] }>;
+}
+
+/** Owner 2026-12-01 — GET /maintenance-tasks/work-done: what was done in a period, for the claim. */
+export interface WorkDoneRow {
+  id: string;
+  /** yyyy-mm-dd (Malaysia) of the date the period is about. */
+  day: string | null;
+  status: TaskStatus;
+  doneAt: string | null;
+  doneBy: string | null;
+  verifiedAt: string | null;
+  verifiedBy: string | null;
+  pencawang: { siteVisitId: string; name: string | null; functionalLocation: string | null; mainhead: string | null };
+  company: { id: string; name: string } | null;
+  team: { id: string; name: string } | null;
+  asset: { id: string; assetCode: string; noTiangLama: string | null };
+  category: "RENTIS" | "CAT_TIANG" | "SELENGGARAAN";
+  label: string;
+  remark: string | null;
+  isNewFinding: boolean;
+  isEmergency: boolean;
+  severity: string | null;
+  repairMethod: string | null;
+  materials: Array<{ description: string; quantity: number; unit: string }>;
+  photos: { BEFORE: number; DURING: number; AFTER: number };
+}
+
+export interface WorkDone {
+  from: string;
+  to: string;
+  dateBy: ReportPeriodDateBy;
+  status: ReportPeriodStatus;
+  truncated: boolean;
+  limit: number;
+  totals: {
+    kejanggalan: number;
+    poles: number;
+    pencawang: number;
+    byCategory: Partial<Record<WorkDoneRow["category"], number>>;
+    byStatus: Record<TaskStatus, number>;
+    byDay: Array<{ day: string; count: number }>;
+  };
+  rows: WorkDoneRow[];
 }

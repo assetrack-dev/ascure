@@ -15,6 +15,7 @@ import {
   RefreshCw,
   Share2,
   ShieldCheck,
+  Trash2,
   UserRound,
   Wrench,
 } from "lucide-react";
@@ -27,6 +28,7 @@ import {
 import { RepairCorrectionsCard } from "@/components/repair-corrections-card";
 import { DefectMaterialsCard } from "@/components/defect-materials-card";
 import { ApiError } from "@/lib/api";
+import { deleteFinding } from "@/lib/maintenance-corrections";
 import { clearStoredSession, readStoredSession, refreshStoredSessionUser } from "@/lib/auth";
 import {
   addDefectComment,
@@ -566,6 +568,7 @@ function DefectDetailContent({ defectId }: { defectId: string }) {
   const [isSavingDueDate, setIsSavingDueDate] = useState(false);
   const [isSavingGovernance, setIsSavingGovernance] = useState(false);
   const [isAddingComment, setIsAddingComment] = useState(false);
+  const [isDeletingFinding, setIsDeletingFinding] = useState(false);
 
   const handleLogout = useCallback(() => {
     clearStoredSession();
@@ -699,6 +702,39 @@ function DefectDetailContent({ defectId }: { defectId: string }) {
   const canManageMaintenance =
     session?.user?.role === "ADMIN" ||
     Boolean(session?.user?.canManageMaintenance);
+  // Owner 2026-12-01: a Kejanggalan added during maintenance can be deleted by
+  // the one who added it (or ADMIN) until TNB verifies. The API re-checks.
+  const canDeleteFinding = Boolean(
+    session?.token &&
+      defect?.isNewFinding &&
+      defect.lifecycleStatus !== "CLOSED" &&
+      defect.status !== "CLOSED" &&
+      (session.user?.role === "ADMIN" ||
+        (defect.findingAddedByUserId && defect.findingAddedByUserId === session.user?.id)),
+  );
+
+  const handleDeleteFinding = async () => {
+    if (!session?.token || !defect) return;
+    const confirmed = window.confirm(
+      `Delete this Kejanggalan "${defect.defectType}" on ${defect.assetCode}?\n\n` +
+        "Only do this if it was added by mistake. Its repair photos are archived and it disappears from the pole, the crew's list and the reports. This cannot be undone.",
+    );
+    if (!confirmed) return;
+    setIsDeletingFinding(true);
+    setError("");
+    try {
+      await deleteFinding(session.token, defect.id);
+      if (window.history.length > 1) router.back();
+      else router.replace("/defects");
+    } catch (failure) {
+      if (failure instanceof ApiError && failure.status === 401) {
+        handleLogout();
+        return;
+      }
+      setError(failure instanceof Error ? failure.message : "Unable to delete this Kejanggalan.");
+      setIsDeletingFinding(false);
+    }
+  };
   const canSaveStatus = Boolean(session?.token && defect && !isReadOnly && !isSavingStatus);
   const canSaveAssignment = Boolean(
     session?.token &&
@@ -1052,6 +1088,18 @@ function DefectDetailContent({ defectId }: { defectId: string }) {
               </div>
             </div>
 
+            <div className="flex flex-wrap items-center gap-2">
+            {canDeleteFinding ? (
+              <button
+                type="button"
+                onClick={() => void handleDeleteFinding()}
+                disabled={isDeletingFinding}
+                className="inline-flex h-10 items-center justify-center gap-2 rounded-md border border-[var(--critical-border)] bg-[var(--critical-bg)] px-4 text-sm font-semibold text-[var(--critical-text)] shadow-[var(--shadow-soft)] transition hover:brightness-95 disabled:cursor-not-allowed disabled:opacity-60"
+              >
+                <Trash2 size={16} />
+                {isDeletingFinding ? "Deleting…" : "Delete this Kejanggalan"}
+              </button>
+            ) : null}
             <button
               type="button"
               onClick={() => (session?.token ? loadDefect(session.token) : undefined)}
@@ -1061,6 +1109,7 @@ function DefectDetailContent({ defectId }: { defectId: string }) {
               <RefreshCw size={16} className={isLoading ? "animate-spin" : ""} />
               Refresh
             </button>
+            </div>
           </div>
 
           <div className="mt-6">

@@ -1,4 +1,4 @@
-import { BadRequestException, ForbiddenException, Injectable, NotFoundException } from '@nestjs/common';
+import { BadRequestException, ForbiddenException, Injectable, Logger, NotFoundException } from '@nestjs/common';
 import {
   DefectLifecycleStatus,
   DefectStatus,
@@ -63,6 +63,8 @@ const emptyCounts = (): Counts => ({ TODO: 0, IN_PROGRESS: 0, SUBMITTED: 0, CLOS
 
 @Injectable()
 export class MaintenanceWorkService {
+  private readonly logger = new Logger(MaintenanceWorkService.name);
+
   constructor(private readonly prisma: PrismaService) {}
 
   /** Which routed Kejanggalan this user works on (never the legacy pool). */
@@ -293,6 +295,7 @@ export class MaintenanceWorkService {
             checklistItemId: true,
             source: true,
             createdAt: true,
+            createdByUserId: true,
             createdBy: { select: { name: true } },
             inspection: {
               select: {
@@ -449,6 +452,11 @@ export class MaintenanceWorkService {
         isNewFinding,
         addedBy: isNewFinding ? item.createdBy?.name ?? null : null,
         addedAt: isNewFinding ? item.createdAt.toISOString() : null,
+        // Owner 2026-12-01: the one who added it may delete it until TNB verifies.
+        canDelete:
+          isNewFinding &&
+          state !== 'CLOSED' &&
+          (item.createdByUserId === user.id || user.role === UserRole.ADMIN),
         remark: item.remark,
         severity: defect.severity,
         isEmergency: defect.isEmergency,
@@ -697,6 +705,74 @@ export class MaintenanceWorkService {
       });
     });
     return { id: image.id, deleted: true };
+  }
+
+  /**
+   * Delete a Kejanggalan added by mistake (owner 2026-12-01). Only a "new
+   * finding" (§13 — added during maintenance, never a survey Kejanggalan), only
+   * by the user who added it (or ADMIN), and only until TNB verifies it. Its
+   * repair photos move to DefectEvidenceImageArchive (files stay on disk); the
+   * finding row goes, taking the Defect, its timeline and materials with it.
+   * The survey answers are untouched — a finding is its own item result.
+   */
+  async deleteFinding(user: RequestUser, defectId: string) {
+    const defect = await this.prisma.defect.findFirst({
+      where: { id: defectId, inspectionItemResult: { inspection: { tenantId: user.tenantId } } },
+      select: {
+        id: true,
+        status: true,
+        lifecycleStatus: true,
+        evidenceImages: true,
+        inspectionItemResult: {
+          select: { id: true, label: true, source: true, createdByUserId: true },
+        },
+      },
+    });
+    if (!defect) {
+      throw new NotFoundException('Kejanggalan not found.');
+    }
+    const item = defect.inspectionItemResult;
+    if (item.source !== InspectionItemResultSource.MAINTENANCE_FINDING) {
+      throw new ForbiddenException('Only a Kejanggalan added during maintenance can be deleted — not a survey one.');
+    }
+    if (user.role !== UserRole.ADMIN && item.createdByUserId !== user.id) {
+      throw new ForbiddenException('Only the person who added this Kejanggalan can delete it.');
+    }
+    if (defect.lifecycleStatus === DefectLifecycleStatus.CLOSED || defect.status === DefectStatus.CLOSED) {
+      throw new BadRequestException('TNB has already verified this repair — it can no longer be deleted.');
+    }
+
+    const now = new Date();
+    await this.prisma.$transaction(async (tx) => {
+      if (defect.evidenceImages.length > 0) {
+        await tx.defectEvidenceImageArchive.createMany({
+          data: defect.evidenceImages.map((image) => ({
+            id: image.id,
+            defectId: image.defectId,
+            createdByUserId: image.createdByUserId,
+            evidenceType: image.evidenceType,
+            fileName: image.fileName,
+            storageKey: image.storageKey,
+            contentType: image.contentType,
+            sizeBytes: image.sizeBytes,
+            url: image.url,
+            note: image.note ? `${image.note} [finding deleted]` : '[finding deleted]',
+            latitude: image.latitude,
+            longitude: image.longitude,
+            timestamp: image.timestamp,
+            createdAt: image.createdAt,
+            deletedAt: now,
+            deletedByUserId: user.id,
+          })),
+        });
+      }
+      // Cascades: Defect → evidence rows, timeline, materials.
+      await tx.inspectionItemResult.delete({ where: { id: item.id } });
+    });
+    this.logger.log(
+      `Finding deleted: defect ${defect.id} "${item.label}" by user ${user.id} (${defect.evidenceImages.length} photo(s) archived)`,
+    );
+    return { id: defect.id, deleted: true };
   }
 
   /** Move a repair photo to another stage — fixes a wrong Before / After (P1). */

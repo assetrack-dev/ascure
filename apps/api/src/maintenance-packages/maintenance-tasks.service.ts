@@ -24,7 +24,8 @@ import {
   TASK_STATUSES,
   TaskStatus,
 } from './dto/maintenance-tasks.dto';
-import { RepairPeriodStatus } from './dto/repair-report.dto';
+import { RepairPeriodDateBy, RepairPeriodStatus } from './dto/repair-report.dto';
+import { MATERIAL_SELECT, serializeMaterials } from './maintenance-materials.util';
 import { dayStart, nextDayStart, previousNoTiangLama } from './maintenance-closure.service';
 import { effectiveLama } from './maintenance-work.service';
 import { REPAIR_EVIDENCE_WHERE } from './package-routing.util';
@@ -44,6 +45,8 @@ type DayCounts = { started: number; completed: number; verified: number };
 const emptyDay = (): DayCounts => ({ started: 0, completed: 0, verified: 0 });
 const emptyStatusCounts = () =>
   Object.fromEntries(TASK_STATUSES.map((status) => [status, 0])) as Record<TaskStatus, number>;
+/** The Work done list (owner 2026-12-01): a big company's month fits; longer = pick a shorter period. */
+const WORK_DONE_LIMIT = 5000;
 /** One Pencawang + team group is opened at a time; this caps a freak group. */
 const ITEMS_LIMIT = 500;
 const SUBMITTED: DefectLifecycleStatus[] = [
@@ -90,6 +93,7 @@ export type RepairPeriodOptions = {
   from?: string | null;
   to?: string | null;
   status?: RepairPeriodStatus | null;
+  dateBy?: RepairPeriodDateBy | null;
   organizationId?: string | null;
   teamId?: string | null;
   category?: MaintenanceCategory | null;
@@ -900,7 +904,14 @@ export class MaintenanceTasksService {
     const start = dayStart(options.from);
     const end = nextDayStart(options.to);
     const status = options.status ?? 'VERIFIED';
-    const verified = Prisma.sql`("verifiedAt" >= ${start} AND "verifiedAt" < ${end})`;
+    const dateBy = options.dateBy ?? 'VERIFIED';
+    // Owner 2026-12-01: by the done date, a verified one counts in the period it
+    // was DONE in (sign-off may come weeks later).
+    const verified =
+      dateBy === 'COMPLETED'
+        ? Prisma.sql`("doneAt" >= ${start} AND "doneAt" < ${end}
+            AND "verifiedAt" IS NOT NULL AND "status" IN ('VERIFIED', 'CANNOT_REPAIR'))`
+        : Prisma.sql`("verifiedAt" >= ${start} AND "verifiedAt" < ${end})`;
     const completed = Prisma.sql`("doneAt" >= ${start} AND "doneAt" < ${end}
       AND "verifiedAt" IS NULL AND "status" IN ('COMPLETED', 'CANNOT_REPAIR'))`;
     const inPeriod =
@@ -931,6 +942,7 @@ export class MaintenanceTasksService {
     `;
     return {
       status,
+      dateBy,
       from: options.from,
       to: options.to,
       pencawang: new Set(rows.map((row) => row.siteVisitId)).size,
@@ -942,6 +954,259 @@ export class MaintenanceTasksService {
         count: row.count,
       })),
     };
+  }
+
+  /* ── Work done by date (owner 2026-12-01) ─────────────────────────────── */
+
+  /**
+   * The "Work done" list a maintenance company claims from: every Kejanggalan
+   * marked done (or verified) in a period, one row each, with per-day,
+   * per-work-type and per-status totals. Same scope as My tasks. By the done
+   * date, `status` keeps VERIFIED (signed off since), COMPLETED (still waiting
+   * for TNB) or BOTH; sent-back work is not done, so it never shows.
+   */
+  async getWorkDone(user: RequestUser, options: RepairPeriodOptions) {
+    if (!options.from || !options.to) {
+      throw new BadRequestException('Pick a from and a to date.');
+    }
+    if (options.from > options.to) {
+      throw new BadRequestException('The from date is after the to date.');
+    }
+    const scope = await this.resolveScope(user);
+    const range = { gte: dayStart(options.from), lt: nextDayStart(options.to) };
+    const dateBy = options.dateBy ?? 'COMPLETED';
+    const status = options.status ?? 'BOTH';
+    const lifecycles: DefectLifecycleStatus[] =
+      dateBy === 'VERIFIED' || status === 'VERIFIED'
+        ? [DefectLifecycleStatus.CLOSED]
+        : status === 'COMPLETED'
+          ? SUBMITTED
+          : [...SUBMITTED, DefectLifecycleStatus.CLOSED];
+    const where: Prisma.DefectWhereInput[] = [
+      this.scopeWhere(user, scope),
+      dateBy === 'VERIFIED' ? { closureVerifiedAt: range } : { maintainedAt: range },
+      { lifecycleStatus: { in: lifecycles } },
+    ];
+    if (options.organizationId) where.push({ maintenanceOrganizationId: options.organizationId });
+    if (options.teamId) {
+      where.push({
+        OR: [
+          { assignedToTeamId: options.teamId },
+          { assignedToTeamId: null, assignedTeamId: options.teamId },
+        ],
+      });
+    }
+    if (options.category) {
+      where.push(
+        options.category === MaintenanceCategory.SELENGGARAAN
+          ? { OR: [{ maintenanceCategory: options.category }, { maintenanceCategory: null }] }
+          : { maintenanceCategory: options.category },
+      );
+    }
+
+    const defects = await this.prisma.defect.findMany({
+      where: { AND: where },
+      take: WORK_DONE_LIMIT + 1,
+      orderBy:
+        dateBy === 'VERIFIED'
+          ? [{ closureVerifiedAt: 'asc' }, { id: 'asc' }]
+          : [{ maintainedAt: 'asc' }, { id: 'asc' }],
+      select: {
+        id: true,
+        status: true,
+        lifecycleStatus: true,
+        resolutionOutcome: true,
+        severity: true,
+        isEmergency: true,
+        maintenanceCategory: true,
+        maintainedAt: true,
+        closureVerifiedAt: true,
+        repairMethodNote: true,
+        repairMethod: { select: { label: true } },
+        maintainedByUser: { select: { name: true } },
+        closureVerifiedByUser: { select: { name: true } },
+        maintenanceOrganization: { select: { id: true, name: true } },
+        assignedToTeam: { select: { id: true, name: true } },
+        assignedTeam: { select: { id: true, name: true } },
+        materials: { select: MATERIAL_SELECT },
+        evidenceImages: { where: REPAIR_EVIDENCE_WHERE, select: { evidenceType: true } },
+        inspectionItemResult: {
+          select: {
+            label: true,
+            remark: true,
+            source: true,
+            inspection: {
+              select: {
+                asset: { select: { id: true, assetCode: true, noTiangLama: true, name: true } },
+                siteVisit: {
+                  select: {
+                    id: true,
+                    pencawangName: true,
+                    pencawangCode: true,
+                    functionalLocation: true,
+                    substation: { select: { name: true, code: true } },
+                    mainheadRecord: { select: { name: true } },
+                  },
+                },
+              },
+            },
+          },
+        },
+      },
+    });
+    const truncated = defects.length > WORK_DONE_LIMIT;
+    const kept = defects.slice(0, WORK_DONE_LIMIT);
+
+    const rows = kept.map((defect) => {
+      const item = defect.inspectionItemResult;
+      const asset = item.inspection.asset;
+      const visit = item.inspection.siteVisit;
+      const photos: Record<'BEFORE' | 'DURING' | 'AFTER', number> = { BEFORE: 0, DURING: 0, AFTER: 0 };
+      for (const image of defect.evidenceImages) {
+        if (image.evidenceType === 'BEFORE' || image.evidenceType === 'DURING' || image.evidenceType === 'AFTER') {
+          photos[image.evidenceType] += 1;
+        }
+      }
+      const at = dateBy === 'VERIFIED' ? defect.closureVerifiedAt : defect.maintainedAt;
+      return {
+        id: defect.id,
+        day: at ? myDay(at) : null,
+        status: taskStatus(defect),
+        doneAt: defect.maintainedAt?.toISOString() ?? null,
+        doneBy: defect.maintainedByUser?.name ?? null,
+        verifiedAt: defect.closureVerifiedAt?.toISOString() ?? null,
+        verifiedBy: defect.closureVerifiedByUser?.name ?? null,
+        pencawang: {
+          siteVisitId: visit.id,
+          name: visit.substation?.name ?? visit.pencawangName ?? visit.pencawangCode ?? null,
+          functionalLocation: visit.functionalLocation ?? visit.pencawangCode ?? visit.substation?.code ?? null,
+          mainhead: visit.mainheadRecord?.name ?? null,
+        },
+        company: defect.maintenanceOrganization,
+        team: defect.assignedToTeam ?? defect.assignedTeam ?? null,
+        asset: { id: asset.id, assetCode: asset.assetCode, noTiangLama: effectiveLama(asset) },
+        category: defect.maintenanceCategory ?? MaintenanceCategory.SELENGGARAAN,
+        label: item.label,
+        remark: item.remark,
+        isNewFinding: item.source === 'MAINTENANCE_FINDING',
+        isEmergency: defect.isEmergency,
+        severity: defect.severity,
+        repairMethod: defect.repairMethod
+          ? `${defect.repairMethod.label}${defect.repairMethodNote ? ` - ${defect.repairMethodNote}` : ''}`
+          : null,
+        materials: serializeMaterials(defect.materials),
+        photos,
+      };
+    });
+
+    const byDay = new Map<string, number>();
+    const byCategory: Record<string, number> = {};
+    const byStatus = emptyStatusCounts();
+    for (const row of rows) {
+      if (row.day) byDay.set(row.day, (byDay.get(row.day) ?? 0) + 1);
+      byCategory[row.category] = (byCategory[row.category] ?? 0) + 1;
+      byStatus[row.status] += 1;
+    }
+    return {
+      from: options.from.slice(0, 10),
+      to: options.to.slice(0, 10),
+      dateBy,
+      status,
+      truncated,
+      limit: WORK_DONE_LIMIT,
+      totals: {
+        kejanggalan: rows.length,
+        poles: new Set(rows.map((row) => row.asset.id)).size,
+        pencawang: new Set(rows.map((row) => row.pencawang.siteVisitId)).size,
+        byCategory,
+        byStatus,
+        byDay: [...byDay.entries()]
+          .sort(([left], [right]) => left.localeCompare(right))
+          .map(([day, count]) => ({ day, count })),
+      },
+      rows,
+    };
+  }
+
+  /** The Work done list as one Excel sheet — one row per Kejanggalan, in date order. */
+  async workDoneWorkbook(user: RequestUser, options: RepairPeriodOptions): Promise<Buffer> {
+    const result = await this.getWorkDone(user, options);
+    const workbook = new Workbook();
+    const sheet = workbook.addWorksheet('Kerja Siap');
+    const statusWord: Record<TaskStatus, string> = {
+      VERIFIED: 'Disahkan',
+      COMPLETED: 'Siap di tapak - menunggu pengesahan',
+      CANNOT_REPAIR: 'Tidak dapat dibaiki',
+      SENT_BACK: 'Dikembalikan',
+      IN_PROGRESS: 'Dalam pembaikan',
+      TODO: 'Belum mula',
+    };
+    const categoryWord: Record<string, string> = {
+      RENTIS: 'Rentis',
+      CAT_TIANG: 'Cat Tiang',
+      SELENGGARAAN: 'Selenggaraan',
+    };
+    type Row = (typeof result.rows)[number];
+    // Dates as Malaysia calendar days (a sheet has no time zone).
+    const asDay = (iso: string | null) => (iso ? new Date(`${myDay(new Date(iso))}T00:00:00Z`) : null);
+    const columns: Array<{ header: string; width: number; value: (row: Row) => string | Date | null }> = [
+      { header: 'Tarikh Siap', width: 13, value: (row) => asDay(row.doneAt) },
+      { header: 'Tarikh Disahkan', width: 15, value: (row) => asDay(row.verifiedAt) },
+      { header: 'Pencawang', width: 30, value: (row) => row.pencawang.name ?? '' },
+      { header: 'Lokasi Fungsian', width: 18, value: (row) => row.pencawang.functionalLocation ?? '' },
+      { header: 'Mainhead', width: 18, value: (row) => row.pencawang.mainhead ?? '' },
+      { header: 'Syarikat', width: 24, value: (row) => row.company?.name ?? '' },
+      { header: 'Pasukan', width: 18, value: (row) => row.team?.name ?? '' },
+      { header: 'No Tiang', width: 18, value: (row) => row.asset.assetCode },
+      { header: 'No Tiang Lama', width: 16, value: (row) => row.asset.noTiangLama ?? '' },
+      { header: 'Jenis Kerja', width: 14, value: (row) => categoryWord[row.category] ?? row.category },
+      { header: 'Kaedah', width: 22, value: (row) => row.repairMethod ?? '' },
+      {
+        header: 'Kejanggalan',
+        width: 42,
+        value: (row) =>
+          `${row.label}${row.remark && row.remark.trim() !== row.label.trim() ? ` - ${row.remark.trim()}` : ''}${
+            row.isNewFinding ? ' (penemuan baharu)' : ''
+          }`,
+      },
+      { header: 'Status', width: 30, value: (row) => statusWord[row.status] },
+      { header: 'Dibaiki Oleh', width: 20, value: (row) => row.doneBy ?? '' },
+      { header: 'Disahkan Oleh', width: 20, value: (row) => row.verifiedBy ?? '' },
+      {
+        header: 'Gambar Sebelum/Semasa/Selepas',
+        width: 16,
+        value: (row) => `${row.photos.BEFORE}/${row.photos.DURING}/${row.photos.AFTER}`,
+      },
+      {
+        header: 'Bahan Digunakan',
+        width: 40,
+        value: (row) =>
+          row.materials
+            .map((material) => `${material.description} ${material.quantity} ${material.unit}`.trim())
+            .join('; '),
+      },
+    ];
+    sheet.columns = [{ width: 6 }, ...columns.map((column) => ({ width: column.width }))];
+    const fmt = (value: string) => value.split('-').reverse().join('/');
+    sheet.addRow([
+      `Senarai Kerja Siap - ${fmt(result.from)} hingga ${fmt(result.to)} (ikut ${
+        result.dateBy === 'VERIFIED' ? 'tarikh disahkan' : 'tarikh siap'
+      })`,
+    ]).font = { bold: true };
+    sheet.addRow([
+      `${result.totals.kejanggalan} Kejanggalan · ${result.totals.poles} tiang · ${result.totals.pencawang} Pencawang${
+        result.truncated ? ` · HAD ${result.limit} BARIS - pilih tempoh lebih pendek` : ''
+      }`,
+    ]);
+    sheet.addRow(['Bil', ...columns.map((column) => column.header)]).font = { bold: true };
+    result.rows.forEach((row, index) => {
+      const added = sheet.addRow([index + 1, ...columns.map((column) => column.value(row))]);
+      added.getCell(2).numFmt = 'dd/mm/yyyy';
+      added.getCell(3).numFmt = 'dd/mm/yyyy';
+    });
+    sheet.views = [{ state: 'frozen', ySplit: 3 }];
+    sheet.autoFilter = { from: { row: 3, column: 1 }, to: { row: 3, column: columns.length + 1 } };
+    return Buffer.from(await workbook.xlsx.writeBuffer());
   }
 
   /* ── one group's Kejanggalan ──────────────────────────────────────────── */

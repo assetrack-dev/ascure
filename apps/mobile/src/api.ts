@@ -867,6 +867,14 @@ export const api = {
     });
   },
 
+  /** Delete a Kejanggalan this user added by mistake (a new finding, never a survey one). */
+  deleteFinding(token: string, defectId: string) {
+    return request<{ id: string; deleted: boolean }>(`/maintenance-work/findings/${defectId}`, {
+      method: 'DELETE',
+      token,
+    });
+  },
+
   /** Plan §20 (P1): move a repair photo to another stage (fix a wrong Before / After). */
   relabelRepairEvidence(token: string, evidenceId: string, evidenceType: 'BEFORE' | 'DURING' | 'AFTER') {
     return request<{ id: string; evidenceType: string }>(`/maintenance-work/evidence/${evidenceId}`, {

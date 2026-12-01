@@ -3,6 +3,7 @@ import { Alert, Image, Linking, Pressable, ScrollView, StyleSheet, Text, TextInp
 import { Feather } from '@expo/vector-icons';
 import { useNavigation, useRoute } from '@react-navigation/native';
 import type { RootStackScreenProps } from '../navigation/types';
+import { api } from '../api';
 import { useSession } from '../context/AuthContext';
 import { useSync } from '../context/SyncContext';
 import { useStampedPhoto } from '../camera/useStampedPhoto';
@@ -86,7 +87,7 @@ export function MaintenancePoleScreen() {
   const navigation = useNavigation<RootStackScreenProps<'MaintenancePole'>['navigation']>();
   const route = useRoute<RootStackScreenProps<'MaintenancePole'>['route']>();
   const { siteVisitId, assetId, workType: preferredWorkType } = route.params;
-  const { user } = useSession();
+  const { user, token } = useSession();
   const { isOffline, runQueueSync } = useSync();
   const theme = useTheme();
   const styles = useMemo(() => createStyles(theme), [theme]);
@@ -566,6 +567,40 @@ export function MaintenancePoleScreen() {
     }
   };
 
+  /** Delete a Kejanggalan this user added by mistake — online only (the server re-checks). */
+  const confirmDeleteFinding = (item: PoleItem) => {
+    if (isOffline) {
+      Alert.alert('Needs signal', 'Deleting a Kejanggalan needs a connection. Try again when you have signal.');
+      return;
+    }
+    Alert.alert(
+      'Delete this Kejanggalan?',
+      `"${item.remark || item.label}"
+
+Only if you added it by mistake. Its repair photos are removed from the report. This cannot be undone.`,
+      [
+        { text: 'Cancel', style: 'cancel' },
+        {
+          text: 'Delete',
+          style: 'destructive',
+          onPress: () => {
+            void (async () => {
+              setActionError(null);
+              try {
+                await api.deleteFinding(token, item.id);
+                await reload();
+              } catch (deleteError) {
+                setActionError(
+                  deleteError instanceof Error ? deleteError.message : 'Unable to delete the Kejanggalan.',
+                );
+              }
+            })();
+          },
+        },
+      ],
+    );
+  };
+
   const dismissFinding = async (finding: LocalFinding) => {
     const files = await removeLocalFinding(finding.tempId);
     await Promise.all(files.map((uri) => deleteRepairPhotoFile(uri).catch(() => undefined)));
@@ -939,6 +974,16 @@ export function MaintenancePoleScreen() {
                 <Text style={styles.sentBackText}>{item.sentBackReason}</Text>
               </View>
             ) : null}
+            {item.canDelete && !item.localFinding && !item.pendingCompletion ? (
+              <Pressable
+                onPress={() => confirmDeleteFinding(item)}
+                accessibilityRole="button"
+                style={styles.deleteFinding}
+              >
+                <Feather name="trash-2" size={14} color={theme.colors.dangerText} />
+                <Text style={styles.deleteFindingText}>Delete (added by mistake)</Text>
+              </Pressable>
+            ) : null}
             {item.localFinding && !item.localFinding.realId && !item.localFinding.rejectedReason ? (
               <Text style={styles.hint}>Added on this phone — waiting to sync.</Text>
             ) : null}
@@ -1264,6 +1309,8 @@ function createStyles(theme: Theme) {
       backgroundColor: theme.colors.warningSoft,
     },
     sentBackText: { flex: 1, fontFamily: theme.fonts.body, fontSize: 13, color: theme.colors.warningText },
+    deleteFinding: { flexDirection: 'row', alignItems: 'center', gap: 6, alignSelf: 'flex-start', marginTop: 8, paddingVertical: 4 },
+    deleteFindingText: { fontFamily: theme.fonts.bodyBold, fontSize: 13, color: theme.colors.dangerText },
     rejected: {
       marginTop: 10,
       padding: 10,

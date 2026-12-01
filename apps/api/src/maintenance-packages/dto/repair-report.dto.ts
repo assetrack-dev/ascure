@@ -19,6 +19,16 @@ import {
 export const REPAIR_PERIOD_STATUSES = ['VERIFIED', 'COMPLETED', 'BOTH'] as const;
 export type RepairPeriodStatus = (typeof REPAIR_PERIOD_STATUSES)[number];
 
+/**
+ * Owner 2026-12-01: which DATE the period is about.
+ *  - VERIFIED  (default, the old behaviour) the TNB sign-off date;
+ *  - COMPLETED the date the crew marked it done on site — contractors sort and
+ *    claim by it. With it, status says which of those to keep: VERIFIED =
+ *    already signed off, COMPLETED = still waiting for TNB, BOTH = either.
+ */
+export const REPAIR_PERIOD_DATE_BASES = ['VERIFIED', 'COMPLETED'] as const;
+export type RepairPeriodDateBy = (typeof REPAIR_PERIOD_DATE_BASES)[number];
+
 /** Which company / work type a repair report covers (docs/PLAN-maintenance-flow.md §16). */
 export class RepairReportQueryDto {
   /** Needed only when several companies in the caller's reach work on the PE. */
@@ -44,6 +54,11 @@ export class RepairReportQueryDto {
   @IsOptional()
   @IsIn(REPAIR_PERIOD_STATUSES)
   status?: RepairPeriodStatus;
+
+  /** With a period: which date counts — the sign-off (default) or the on-site done date. */
+  @IsOptional()
+  @IsIn(REPAIR_PERIOD_DATE_BASES)
+  dateBy?: RepairPeriodDateBy;
 
   /** With a period: one team's work only. */
   @IsOptional()
