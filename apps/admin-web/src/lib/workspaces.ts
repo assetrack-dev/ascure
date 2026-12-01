@@ -458,7 +458,7 @@ function maintenanceCompanyMenu(user: AuthUser | null): Menu {
     items.push(item("/maintenance-verification", { section: "maintenance" }));
   }
   // Repair reports: the company's Manager and Supervisor (plan §16 Q7).
-  items.push(item("/maintenance-reports", { label: "Repair reports", section: "insights" }));
+  items.push(item("/maintenance-reports", { label: "Work done & reports", section: "insights" }));
   if (isManager) {
     items.push(
       item("/crew-performance?tab=maintenance", { label: "Crew performance", section: "insights" }),

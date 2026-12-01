@@ -5,6 +5,7 @@ import { useRouter } from "next/navigation";
 import { Download, FileArchive, FileText } from "lucide-react";
 import { AppShell } from "@/components/app-shell";
 import { AuthGuard } from "@/components/auth-guard";
+import { WorkDoneCard } from "@/components/maintenance-work-done-card";
 import {
   Card,
   CardHead,
@@ -23,7 +24,12 @@ import {
 } from "@/lib/maintenance-packages";
 import { fetchReportPeriod, fetchTaskGroups, startRepairReportsByDate } from "@/lib/maintenance-tasks";
 import type { AuthSession } from "@/types/auth";
-import type { ReportPeriod, ReportPeriodStatus, TaskGroups } from "@/types/maintenance-tasks";
+import type {
+  ReportPeriod,
+  ReportPeriodDateBy,
+  ReportPeriodStatus,
+  TaskGroups,
+} from "@/types/maintenance-tasks";
 
 /**
  * Plan §21.2 #5 (R7) — a maintenance company's repair reports by date: pick a
@@ -31,6 +37,27 @@ import type { ReportPeriod, ReportPeriodStatus, TaskGroups } from "@/types/maint
  * Pencawang (only that period's Kejanggalan, "Tempoh" in the header, DRAF while
  * any of them is not verified) plus ringkasan.xlsx, as one ZIP.
  */
+
+/** Owner 2026-12-01: contractors sort and claim by the day the work was done. */
+const DATE_BY_OPTIONS: Array<{ value: ReportPeriodDateBy; label: string }> = [
+  { value: "COMPLETED", label: "Date completed on site" },
+  { value: "VERIFIED", label: "Date verified by TNB" },
+];
+
+/** With "Date completed": which of the work done in the period to include. */
+const DONE_STATUS_OPTIONS: Array<{ value: ReportPeriodStatus; label: string }> = [
+  { value: "BOTH", label: "All" },
+  { value: "VERIFIED", label: "Verified · for claims" },
+  { value: "COMPLETED", label: "Not verified yet" },
+];
+
+const DONE_STATUS_HINT: Record<ReportPeriodStatus, string> = {
+  BOTH: "Every Kejanggalan the crew marked done in the period, verified or not. Each PDF name starts with the day the work was finished, and ringkasan.xlsx is in date order. A PDF is marked DRAF while any listed Kejanggalan is not verified.",
+  VERIFIED:
+    "Kejanggalan marked done in the period that TNB has since verified. Only these are valid for a claim. Each PDF name starts with the day the work was finished.",
+  COMPLETED:
+    "Kejanggalan marked done in the period that TNB has not verified yet. The PDFs are marked DRAF: not for claims.",
+};
 
 const STATUS_OPTIONS: Array<{ value: ReportPeriodStatus; label: string }> = [
   { value: "VERIFIED", label: "Verified · for claims" },
@@ -75,7 +102,8 @@ function MaintenanceReportsContent() {
   const [session, setSession] = useState<AuthSession | null>(null);
   const [from, setFrom] = useState(() => presets()[0].from);
   const [to, setTo] = useState(myDay);
-  const [status, setStatus] = useState<ReportPeriodStatus>("VERIFIED");
+  const [dateBy, setDateBy] = useState<ReportPeriodDateBy>("COMPLETED");
+  const [status, setStatus] = useState<ReportPeriodStatus>("BOTH");
   const [category, setCategory] = useState("");
   const [teamId, setTeamId] = useState("");
   const [organizationId, setOrganizationId] = useState("");
@@ -124,6 +152,7 @@ function MaintenanceReportsContent() {
     from,
     to,
     status,
+    dateBy,
     category: category || undefined,
     teamId: teamId || undefined,
     organizationId: organizationId || undefined,
@@ -204,13 +233,13 @@ function MaintenanceReportsContent() {
         <div className="mx-auto max-w-5xl">
           <PageHeader
             eyebrow="Maintenance"
-            title="Reports"
-            subtitle="Repair reports for a period: one PDF per Pencawang with only that period's Kejanggalan, plus a ringkasan.xlsx with one row per Kejanggalan, in one ZIP."
+            title="Work done & reports"
+            subtitle="Pick a period: the list of work done in it (with Excel, for the claim), and the repair reports for it — one PDF per Pencawang plus ringkasan.xlsx, in one ZIP."
           />
 
           <div className="mt-6 space-y-5">
             <Card>
-              <CardHead title="Repair reports by date" />
+              <CardHead title="Period" />
               <div className="mt-4 space-y-4">
                 <div className="flex flex-wrap items-end gap-3">
                   <label className="block">
@@ -257,16 +286,37 @@ function MaintenanceReportsContent() {
                 ) : null}
 
                 <div>
+                  <p className="mb-1.5 text-[12.5px] font-semibold text-[var(--foreground-soft)]">Which date</p>
+                  <div className="overflow-x-auto">
+                    <Seg
+                      aria-label="Which date"
+                      options={DATE_BY_OPTIONS}
+                      value={dateBy}
+                      onChange={(next) => {
+                        setDateBy(next);
+                        // "Both" means different things per date; start each from its usual pick.
+                        setStatus(next === "COMPLETED" ? "BOTH" : "VERIFIED");
+                      }}
+                    />
+                  </div>
+                </div>
+
+                <div>
                   <p className="mb-1.5 text-[12.5px] font-semibold text-[var(--foreground-soft)]">Which Kejanggalan</p>
                   <div className="overflow-x-auto">
-                    <Seg aria-label="Status" options={STATUS_OPTIONS} value={status} onChange={setStatus} />
+                    <Seg
+                      aria-label="Status"
+                      options={dateBy === "COMPLETED" ? DONE_STATUS_OPTIONS : STATUS_OPTIONS}
+                      value={status}
+                      onChange={setStatus}
+                    />
                   </div>
                   <p
                     className={`mt-2 text-[12.5px] ${
                       status === "VERIFIED" ? "text-[var(--muted)]" : "text-[var(--warning-text)]"
                     }`}
                   >
-                    {STATUS_HINT[status]}
+                    {dateBy === "COMPLETED" ? DONE_STATUS_HINT[status] : STATUS_HINT[status]}
                   </p>
                 </div>
 
@@ -317,6 +367,27 @@ function MaintenanceReportsContent() {
                   </select>
                 </div>
 
+                {error ? (
+                  <div className="rounded-[var(--radius-control)] border border-[var(--critical-border)] bg-[var(--critical-bg)] px-3 py-2 text-[13px] text-[var(--critical-text)]">
+                    {error}
+                  </div>
+                ) : null}
+              </div>
+            </Card>
+
+            <WorkDoneCard
+              token={session?.token ?? null}
+              options={periodOptions}
+              showCompany={showCompany}
+              onError={fail}
+            />
+
+            <Card>
+              <CardHead
+                title="Repair reports (ZIP)"
+                hint="One PDF per Pencawang with only this period's Kejanggalan, plus ringkasan.xlsx."
+              />
+              <div className="mt-4 space-y-4">
                 <div className="rounded-[var(--radius-control)] border border-[var(--line)] bg-[var(--panel-muted)] p-3">
                   {isPreviewing && !preview ? (
                     <p className="text-[13px] text-[var(--muted)]">Checking the period…</p>
@@ -354,12 +425,6 @@ function MaintenanceReportsContent() {
                     <p className="text-[13px] text-[var(--muted)]">Pick a period.</p>
                   )}
                 </div>
-
-                {error ? (
-                  <div className="rounded-[var(--radius-control)] border border-[var(--critical-border)] bg-[var(--critical-bg)] px-3 py-2 text-[13px] text-[var(--critical-text)]">
-                    {error}
-                  </div>
-                ) : null}
 
                 <div className="flex flex-wrap items-center gap-3">
                   {done ? (

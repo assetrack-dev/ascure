@@ -38,7 +38,7 @@ import {
   RepairStatus,
 } from './repair-report-layout';
 import { dayStart, nextDayStart, previousNoTiangLama } from './maintenance-closure.service';
-import { RepairPeriodStatus } from './dto/repair-report.dto';
+import { RepairPeriodDateBy, RepairPeriodStatus } from './dto/repair-report.dto';
 import { MaintenanceTasksService } from './maintenance-tasks.service';
 import { effectiveLama } from './maintenance-work.service';
 
@@ -66,6 +66,13 @@ const PERIOD_STATUS_LABEL: Record<RepairPeriodStatus, string> = {
   VERIFIED: 'Disahkan',
   COMPLETED: 'Siap di tapak, belum disahkan',
   BOTH: 'Disahkan + siap di tapak',
+};
+
+/** The same, when the period is by the on-site done date (owner 2026-12-01). */
+const PERIOD_DONE_LABEL: Record<RepairPeriodStatus, string> = {
+  VERIFIED: 'sudah disahkan',
+  COMPLETED: 'belum disahkan',
+  BOTH: 'semua',
 };
 
 /** ringkasan.xlsx status words (same as the PDF chips). */
@@ -121,6 +128,8 @@ export type RepairReportOptions = {
   to?: string | null;
   /** … in this status (default VERIFIED) … */
   status?: RepairPeriodStatus | null;
+  /** … by this date: the TNB sign-off (default) or the on-site done date … */
+  dateBy?: RepairPeriodDateBy | null;
   /** … of this team. */
   teamId?: string | null;
 };
@@ -152,10 +161,11 @@ export class RepairReportService {
   private periodWhere(options: RepairReportOptions): Prisma.DefectWhereInput[] {
     if (!options.from || !options.to) return [];
     const range = { gte: dayStart(options.from), lt: nextDayStart(options.to) };
-    const verified: Prisma.DefectWhereInput = {
-      lifecycleStatus: DefectLifecycleStatus.CLOSED,
-      closureVerifiedAt: range,
-    };
+    // Owner 2026-12-01: by the done date, a verified one belongs to the period it was done in.
+    const verified: Prisma.DefectWhereInput =
+      options.dateBy === 'COMPLETED'
+        ? { lifecycleStatus: DefectLifecycleStatus.CLOSED, maintainedAt: range }
+        : { lifecycleStatus: DefectLifecycleStatus.CLOSED, closureVerifiedAt: range };
     const completed: Prisma.DefectWhereInput = {
       lifecycleStatus: { in: [DefectLifecycleStatus.COMPLETED, DefectLifecycleStatus.VERIFICATION_PENDING] },
       maintainedAt: range,
@@ -178,7 +188,8 @@ export class RepairReportService {
   private periodLabel(options: RepairReportOptions) {
     if (!options.from || !options.to) return undefined;
     const day = (value: string) => value.slice(0, 10).split('-').reverse().join('/');
-    return `${day(options.from)} - ${day(options.to)} (${PERIOD_STATUS_LABEL[options.status ?? 'VERIFIED']})`;
+    const basis = options.dateBy === 'COMPLETED' ? `ikut tarikh siap; ${PERIOD_DONE_LABEL[options.status ?? 'VERIFIED']}` : PERIOD_STATUS_LABEL[options.status ?? 'VERIFIED'];
+    return `${day(options.from)} - ${day(options.to)} (${basis})`;
   }
 
   async generate(
@@ -464,7 +475,18 @@ export class RepairReportService {
 
     const periodPart =
       options.from && options.to ? `-${options.from.slice(0, 10)}_${options.to.slice(0, 10)}` : '';
-    const filename = `laporan-pembaikan-${this.forFilename(pencawangName || 'pencawang')}-${this.forFilename(
+    // Owner 2026-12-01: by the done date, the name starts with the day the
+    // Pencawang's listed work was finished, so a folder of reports sorts by it.
+    const lastDone =
+      options.from && options.to && options.dateBy === 'COMPLETED'
+        ? defects.reduce<Date | null>(
+            (latest, defect) =>
+              defect.maintainedAt && (!latest || defect.maintainedAt > latest) ? defect.maintainedAt : latest,
+            null,
+          )
+        : null;
+    const donePart = lastDone ? `${this.fmtDate(lastDone).split('/').reverse().join('-')}_` : '';
+    const filename = `${donePart}laporan-pembaikan-${this.forFilename(pencawangName || 'pencawang')}-${this.forFilename(
       organization.name,
     )}${category ? `-${category.toLowerCase()}` : ''}${periodPart}.pdf`;
     return { buffer, filename, rows };
@@ -602,8 +624,12 @@ export class RepairReportService {
         }\n${manifest.join('\n')}\n`,
         { name: 'SENARAI.txt' },
       );
-      // Plan §21 (R7): one row per Kejanggalan of the period, for the claim.
+      // Plan §21 (R7): one row per Kejanggalan of the period, for the claim —
+      // in date order (the done date, or the sign-off date).
       if (byDate) {
+        const dateOf = (row: RepairSummaryRow) =>
+          (options.dateBy === 'COMPLETED' ? row.repairedAt : (row.verifiedAt ?? row.repairedAt))?.getTime() ?? 0;
+        summary.sort((left, right) => dateOf(left) - dateOf(right));
         archive.append(await this.summaryWorkbook(summary, period ?? ''), { name: 'ringkasan.xlsx' });
       }
       await archive.finalize();

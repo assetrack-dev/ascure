@@ -4088,6 +4088,8 @@ export class DefectsService {
       isEmergency: defect.isEmergency,
       // Added during maintenance, not in the survey (docs/PLAN-maintenance-flow.md §13).
       isNewFinding: item.source === 'MAINTENANCE_FINDING',
+      // Who added the finding — they (or ADMIN) may delete it until TNB verifies.
+      findingAddedByUserId: item.source === 'MAINTENANCE_FINDING' ? item.createdByUserId : null,
       lifecycleStatus: defect.lifecycleStatus,
       resolutionOutcome: defect.resolutionOutcome,
       assignedUserId,

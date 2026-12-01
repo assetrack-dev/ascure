@@ -679,6 +679,9 @@ function normalizeDefectDetail(rawDefect: unknown): DefectDetail | null {
   return {
     ...baseDefect,
     checklistItemId: firstString(record, ["checklistItemId"]),
+    // Plan §13 — added during maintenance; its adder may delete it (owner 2026-12-01).
+    isNewFinding: record.isNewFinding === true,
+    findingAddedByUserId: firstString(record, ["findingAddedByUserId"]),
     checklistRemark: firstString(record, ["checklistRemark", "remark"]),
     result: firstString(record, ["result", "inspectionResultValue"]),
     cycleNumber:

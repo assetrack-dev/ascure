@@ -33,6 +33,28 @@ export class MaintenanceTasksController {
     return this.tasks.periodTargets(user, query);
   }
 
+  /** Owner 2026-12-01: every Kejanggalan done (or verified) in a period — for the claim. */
+  @Get('work-done')
+  getWorkDone(@CurrentUser() user: RequestUser, @Query() query: RepairReportQueryDto) {
+    return this.tasks.getWorkDone(user, query);
+  }
+
+  @Get('work-done.xlsx')
+  async workDoneXlsx(
+    @CurrentUser() user: RequestUser,
+    @Query() query: RepairReportQueryDto,
+    @Res({ passthrough: true }) res: Response,
+  ): Promise<StreamableFile> {
+    const buffer = await this.tasks.workDoneWorkbook(user, query);
+    res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+    res.setHeader(
+      'Content-Disposition',
+      `attachment; filename="kerja-siap-${(query.from ?? '').slice(0, 10)}_${(query.to ?? '').slice(0, 10)}.xlsx"`,
+    );
+    res.setHeader('Access-Control-Expose-Headers', 'Content-Disposition');
+    return new StreamableFile(buffer);
+  }
+
   /** Plan §21.2 #1: TNB Today — each company's day by work type + 30 days. */
   @Get('tnb/today')
   getTnbToday(@CurrentUser() user: RequestUser, @Query() query: MaintenanceOverviewQueryDto) {

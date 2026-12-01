@@ -81,6 +81,15 @@ export class MaintenanceWorkController {
     return this.work.deleteEvidenceImage(user, imageId);
   }
 
+  /** Delete a Kejanggalan the caller added by mistake during maintenance (not a survey one). */
+  @Delete('findings/:defectId')
+  deleteFinding(
+    @CurrentUser() user: RequestUser,
+    @Param('defectId', ParseUUIDPipe) defectId: string,
+  ) {
+    return this.work.deleteFinding(user, defectId);
+  }
+
   /** Fix a repair photo's stage (Before / During / After). */
   @Patch('evidence/:imageId')
   relabelEvidence(
