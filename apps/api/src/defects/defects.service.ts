@@ -56,6 +56,7 @@ import {
 } from '../common/uploads.constants';
 import { RequestUser } from '../common/interfaces/request-user.interface';
 import { PrismaService } from '../prisma/prisma.service';
+import { findingDeleteScope, mayDeleteFindingOf } from '../maintenance-packages/maintenance-finding.util';
 import { CompleteDefectMaintenanceDto } from './dto/complete-defect-maintenance.dto';
 import { CreateDefectCommentDto } from './dto/create-defect-comment.dto';
 import { DelegateDefectDto } from './dto/delegate-defect.dto';
@@ -980,8 +981,18 @@ export class DefectsService {
 
   async getDetail(user: RequestUser, defectId: string) {
     const defect = await this.findOrCreateAccessibleDefect(user, defectId);
+    const detail = this.serializeDefectDetail(defect);
 
-    return this.serializeDefectDetail(defect);
+    // Owner 2026-12-01: a Kejanggalan added during maintenance may be deleted by
+    // a manager of the company doing it (or ADMIN) until TNB verifies — never a
+    // survey one. The web decides the button from this; the API re-checks.
+    const closed =
+      defect.lifecycleStatus === DefectLifecycleStatus.CLOSED || defect.status === DefectStatus.CLOSED;
+    const canDeleteFinding =
+      detail.isNewFinding &&
+      !closed &&
+      mayDeleteFindingOf(await findingDeleteScope(this.prisma, user), defect.maintenanceOrganizationId);
+    return { ...detail, canDeleteFinding };
   }
 
   /**
@@ -4088,8 +4099,6 @@ export class DefectsService {
       isEmergency: defect.isEmergency,
       // Added during maintenance, not in the survey (docs/PLAN-maintenance-flow.md §13).
       isNewFinding: item.source === 'MAINTENANCE_FINDING',
-      // Who added the finding — they (or ADMIN) may delete it until TNB verifies.
-      findingAddedByUserId: item.source === 'MAINTENANCE_FINDING' ? item.createdByUserId : null,
       lifecycleStatus: defect.lifecycleStatus,
       resolutionOutcome: defect.resolutionOutcome,
       assignedUserId,

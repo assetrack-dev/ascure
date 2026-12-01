@@ -702,16 +702,10 @@ function DefectDetailContent({ defectId }: { defectId: string }) {
   const canManageMaintenance =
     session?.user?.role === "ADMIN" ||
     Boolean(session?.user?.canManageMaintenance);
-  // Owner 2026-12-01: a Kejanggalan added during maintenance can be deleted by
-  // the one who added it (or ADMIN) until TNB verifies. The API re-checks.
-  const canDeleteFinding = Boolean(
-    session?.token &&
-      defect?.isNewFinding &&
-      defect.lifecycleStatus !== "CLOSED" &&
-      defect.status !== "CLOSED" &&
-      (session.user?.role === "ADMIN" ||
-        (defect.findingAddedByUserId && defect.findingAddedByUserId === session.user?.id)),
-  );
+  // Owner 2026-12-01: a Kejanggalan added during maintenance can be deleted by a
+  // manager of the company doing it (or ADMIN) until TNB verifies — decided by
+  // the server (MANAGER collapses to VIEWER client-side). The API re-checks.
+  const canDeleteFinding = Boolean(session?.token && defect?.canDeleteFinding);
 
   const handleDeleteFinding = async () => {
     if (!session?.token || !defect) return;
