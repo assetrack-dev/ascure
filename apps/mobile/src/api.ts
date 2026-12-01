@@ -867,7 +867,7 @@ export const api = {
     });
   },
 
-  /** Delete a Kejanggalan this user added by mistake (a new finding, never a survey one). */
+  /** Manager: delete a Kejanggalan added by mistake during maintenance (never a survey one). */
   deleteFinding(token: string, defectId: string) {
     return request<{ id: string; deleted: boolean }>(`/maintenance-work/findings/${defectId}`, {
       method: 'DELETE',

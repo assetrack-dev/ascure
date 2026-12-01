@@ -16,7 +16,12 @@ import { isCannotRepairOutcome } from '../common/authorization/maintenance-closu
 import { RequestUser } from '../common/interfaces/request-user.interface';
 import { PrismaService } from '../prisma/prisma.service';
 import { AddMaintenanceFindingDto } from './dto/maintenance-finding.dto';
-import { createMaintenanceFinding, loadVisitFindingItems } from './maintenance-finding.util';
+import {
+  createMaintenanceFinding,
+  findingDeleteScope,
+  loadVisitFindingItems,
+  mayDeleteFindingOf,
+} from './maintenance-finding.util';
 import { MATERIAL_SELECT, loadMaterialCatalog, serializeMaterials } from './maintenance-materials.util';
 import { resolveRoutingTarget } from './package-routing.util';
 import { pickPolePhotos, type PolePhoto } from './pole-photos.util';
@@ -255,6 +260,7 @@ export class MaintenanceWorkService {
   /** Every pole of one package with its Kejanggalan — the offline work pack. */
   async getPackage(user: RequestUser, siteVisitId: string) {
     const scope = await this.workScope(user);
+    const deleteScope = await findingDeleteScope(this.prisma, user);
     const defects = await this.prisma.defect.findMany({
       where: {
         AND: [scope.where, { inspectionItemResult: { inspection: { siteVisitId } } }],
@@ -295,7 +301,6 @@ export class MaintenanceWorkService {
             checklistItemId: true,
             source: true,
             createdAt: true,
-            createdByUserId: true,
             createdBy: { select: { name: true } },
             inspection: {
               select: {
@@ -452,11 +457,9 @@ export class MaintenanceWorkService {
         isNewFinding,
         addedBy: isNewFinding ? item.createdBy?.name ?? null : null,
         addedAt: isNewFinding ? item.createdAt.toISOString() : null,
-        // Owner 2026-12-01: the one who added it may delete it until TNB verifies.
+        // Owner 2026-12-01: the company's manager may delete it until TNB verifies.
         canDelete:
-          isNewFinding &&
-          state !== 'CLOSED' &&
-          (item.createdByUserId === user.id || user.role === UserRole.ADMIN),
+          isNewFinding && state !== 'CLOSED' && mayDeleteFindingOf(deleteScope, defect.maintenanceOrganizationId),
         remark: item.remark,
         severity: defect.severity,
         isEmergency: defect.isEmergency,
@@ -708,9 +711,10 @@ export class MaintenanceWorkService {
   }
 
   /**
-   * Delete a Kejanggalan added by mistake (owner 2026-12-01). Only a "new
-   * finding" (§13 — added during maintenance, never a survey Kejanggalan), only
-   * by the user who added it (or ADMIN), and only until TNB verifies it. Its
+   * Delete a Kejanggalan added by mistake (owner 2026-12-01, revised). Only a
+   * "new finding" (§13 — added during maintenance, never a survey Kejanggalan),
+   * only by a MANAGER of the company it is routed to (or ADMIN) — never the crew
+   * — and only until TNB verifies it. Its
    * repair photos move to DefectEvidenceImageArchive (files stay on disk); the
    * finding row goes, taking the Defect, its timeline and materials with it.
    * The survey answers are untouched — a finding is its own item result.
@@ -722,9 +726,10 @@ export class MaintenanceWorkService {
         id: true,
         status: true,
         lifecycleStatus: true,
+        maintenanceOrganizationId: true,
         evidenceImages: true,
         inspectionItemResult: {
-          select: { id: true, label: true, source: true, createdByUserId: true },
+          select: { id: true, label: true, source: true },
         },
       },
     });
@@ -735,8 +740,8 @@ export class MaintenanceWorkService {
     if (item.source !== InspectionItemResultSource.MAINTENANCE_FINDING) {
       throw new ForbiddenException('Only a Kejanggalan added during maintenance can be deleted — not a survey one.');
     }
-    if (user.role !== UserRole.ADMIN && item.createdByUserId !== user.id) {
-      throw new ForbiddenException('Only the person who added this Kejanggalan can delete it.');
+    if (!mayDeleteFindingOf(await findingDeleteScope(this.prisma, user), defect.maintenanceOrganizationId)) {
+      throw new ForbiddenException('Only a manager of the company doing this work can delete this Kejanggalan.');
     }
     if (defect.lifecycleStatus === DefectLifecycleStatus.CLOSED || defect.status === DefectStatus.CLOSED) {
       throw new BadRequestException('TNB has already verified this repair — it can no longer be deleted.');

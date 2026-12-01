@@ -171,6 +171,7 @@ describe('Authz · maintenance new finding (§13)', () => {
 
     token.techA = await login(app, EMAILS.techA);
     token.mgrA = await login(app, EMAILS.mgrA);
+    token.supA = await login(app, EMAILS.supA);
     token.mgrB = await login(app, EMAILS.mgrB);
     token.adminT1 = await login(app, EMAILS.adminT1);
   });
@@ -506,7 +507,7 @@ describe('Authz · maintenance new finding (§13)', () => {
     });
   });
 
-  // Owner 2026-12-01: a Kejanggalan added by mistake can be deleted by whoever added it.
+  // Owner 2026-12-01 (revised): only the company's manager deletes a mistaken finding — never the crew.
   describe('delete a mistaken finding', () => {
     const remove = (who: string, defectId: string) =>
       http(app, token[who]).del(`/api/v1/maintenance-work/findings/${defectId}`);
@@ -532,44 +533,52 @@ describe('Authz · maintenance new finding (§13)', () => {
       await rm(buildDefectEvidenceImagesDirectory(mistaken), { recursive: true, force: true });
     });
 
-    it('the pack offers Delete to the one who added it only', async () => {
-      expect(findingOn(await pack('techA'), mistaken)).toMatchObject({ canDelete: true });
-      expect(findingOn(await pack('mgrA'), mistaken)).toMatchObject({ canDelete: false });
+    it('the pack offers Delete to the company manager only — not to the crew who added it', async () => {
+      expect(findingOn(await pack('mgrA'), mistaken)).toMatchObject({ canDelete: true });
+      expect(findingOn(await pack('techA'), mistaken)).toMatchObject({ canDelete: false });
       // A survey Kejanggalan never offers it.
-      expect(findingOn(await pack('techA'), F.surveyDefect)).toMatchObject({ canDelete: false });
+      expect(findingOn(await pack('mgrA'), F.surveyDefect)).toMatchObject({ canDelete: false });
+      const detail = await http(app, token.mgrA).get(`/api/v1/defects/${mistaken}`).expect(200);
+      expect(detail.body.canDeleteFinding).toBe(true);
     });
 
-    it('someone else (even their manager) cannot delete it; a survey Kejanggalan cannot be deleted', async () => {
-      await remove('mgrA', mistaken).expect(403);
+    it('the crew (even the one who added it), a supervisor and another company cannot delete it', async () => {
+      await remove('techA', mistaken).expect(403);
+      await remove('supA', mistaken).expect(403);
       await remove('mgrB', mistaken).expect(403);
-      await remove('techA', F.surveyDefect).expect(403);
     });
 
-    it('the adder deletes it: gone from the pole, its photo archived, the survey untouched', async () => {
-      await remove('techA', mistaken).expect(200);
+    it('a survey Kejanggalan can never be deleted by the maintenance team', async () => {
+      await remove('mgrA', F.surveyDefect).expect(403);
+      const detail = await http(app, token.mgrA).get(`/api/v1/defects/${F.surveyDefect}`).expect(200);
+      expect(detail.body.canDeleteFinding).toBe(false);
+    });
+
+    it('the manager deletes it: gone from the pole, its photo archived, the survey untouched', async () => {
+      await remove('mgrA', mistaken).expect(200);
       expect(await prisma.defect.count({ where: { id: mistaken } })).toBe(0);
       expect(await prisma.inspectionItemResult.count({ where: { clientRef: 'finding-mistake' } })).toBe(0);
       const archived = await prisma.defectEvidenceImageArchive.findMany({ where: { defectId: mistaken } });
       expect(archived).toHaveLength(1);
-      expect(archived[0]).toMatchObject({ evidenceType: 'BEFORE', deletedByUserId: IDS.user.techA });
-      expect(findingOn(await pack('techA'), mistaken)).toBeUndefined();
+      expect(archived[0]).toMatchObject({ evidenceType: 'BEFORE', deletedByUserId: IDS.user.mgrA });
+      expect(findingOn(await pack('mgrA'), mistaken)).toBeUndefined();
       expect(await prisma.defect.count({ where: { id: F.surveyDefect } })).toBe(1);
-      await remove('techA', mistaken).expect(404);
+      await remove('mgrA', mistaken).expect(404);
     });
 
     it('once TNB has verified it, it can no longer be deleted', async () => {
       await prisma.defect.update({ where: { id: createdDefects[0] }, data: { lifecycleStatus: 'CLOSED' } });
       try {
-        await remove('techA', createdDefects[0]).expect(400);
+        await remove('mgrA', createdDefects[0]).expect(400);
+        const detail = await http(app, token.mgrA).get(`/api/v1/defects/${createdDefects[0]}`).expect(200);
+        expect(detail.body.canDeleteFinding).toBe(false);
       } finally {
         await prisma.defect.update({ where: { id: createdDefects[0] }, data: { lifecycleStatus: 'COMPLETED' } });
       }
     });
 
-    it('ADMIN may delete anyone’s finding; the defect page tells who added it', async () => {
+    it('ADMIN may delete a finding too', async () => {
       const target = createdDefects[1]; // techA's free-text finding
-      const detail = await http(app, token.adminT1).get(`/api/v1/defects/${target}`).expect(200);
-      expect(detail.body.findingAddedByUserId).toBe(IDS.user.techA);
       await remove('adminT1', target).expect(200);
       expect(await prisma.defect.count({ where: { id: target } })).toBe(0);
     });
