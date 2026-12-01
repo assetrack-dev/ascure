@@ -15,10 +15,14 @@ import {
   MaintenanceCategory,
   Prisma,
   SurveyLifecycleStatus,
+  UserRole,
 } from '@prisma/client';
 import { buildInitialDefectData } from '../defects/defect-materialization.util';
 import { isDefectSelectOption } from '../inspections/checklist-verdict.util';
 import { normalizeTemplateSelectOptions } from '../templates/template-builder.constants';
+import { buildScopeContext } from '../common/authorization/scope-context';
+import { RequestUser } from '../common/interfaces/request-user.interface';
+import { PrismaService } from '../prisma/prisma.service';
 import { applyPackageRouting } from './package-routing.util';
 
 /**
@@ -438,4 +442,29 @@ export async function loadVisitFindingItems(
     templateId,
     items: buildFindingItems(items.filter((item) => item.templateId === templateId)),
   }));
+}
+
+/**
+ * Owner 2026-12-01 (revised): who may delete a Kejanggalan added during
+ * maintenance. Only a contractor MANAGER, for work routed to their own company
+ * (plus the subcontractor companies they oversee — the same reach as their work
+ * pack), or ADMIN. Never the crew who added it, never TNB, and never a survey
+ * Kejanggalan (the caller checks the source).
+ * Returns 'ALL' (ADMIN), the company ids a manager covers, or null (not allowed).
+ */
+export async function findingDeleteScope(
+  prisma: PrismaService,
+  user: RequestUser,
+): Promise<'ALL' | string[] | null> {
+  if (user.role === UserRole.ADMIN) return 'ALL';
+  if (user.role !== UserRole.MANAGER || !user.organizationId) return null;
+  const ctx = await buildScopeContext(prisma, user);
+  if (ctx.isClientViewer) return null;
+  return ctx.maintenanceOrgIds.length > 0 ? ctx.maintenanceOrgIds : [user.organizationId];
+}
+
+/** Is a finding routed to this company inside the delete scope? */
+export function mayDeleteFindingOf(scope: 'ALL' | string[] | null, organizationId: string | null) {
+  if (scope === 'ALL') return true;
+  return Boolean(scope && organizationId && scope.includes(organizationId));
 }

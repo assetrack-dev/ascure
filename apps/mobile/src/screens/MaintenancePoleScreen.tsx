@@ -567,7 +567,7 @@ export function MaintenancePoleScreen() {
     }
   };
 
-  /** Delete a Kejanggalan this user added by mistake — online only (the server re-checks). */
+  /** Manager: delete a Kejanggalan added by mistake during maintenance — online only (the server re-checks). */
   const confirmDeleteFinding = (item: PoleItem) => {
     if (isOffline) {
       Alert.alert('Needs signal', 'Deleting a Kejanggalan needs a connection. Try again when you have signal.');
@@ -577,7 +577,7 @@ export function MaintenancePoleScreen() {
       'Delete this Kejanggalan?',
       `"${item.remark || item.label}"
 
-Only if you added it by mistake. Its repair photos are removed from the report. This cannot be undone.`,
+Only if it was added by mistake. Its repair photos are removed from the report. This cannot be undone.`,
       [
         { text: 'Cancel', style: 'cancel' },
         {
