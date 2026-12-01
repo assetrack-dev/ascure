@@ -170,6 +170,7 @@ describe('Authz · maintenance new finding (§13)', () => {
     });
 
     token.techA = await login(app, EMAILS.techA);
+    token.mgrA = await login(app, EMAILS.mgrA);
     token.mgrB = await login(app, EMAILS.mgrB);
     token.adminT1 = await login(app, EMAILS.adminT1);
   });
@@ -426,6 +427,151 @@ describe('Authz · maintenance new finding (§13)', () => {
         .field('templateItemId', F.poleItem)
         .attach('file', JPEG, { filename: 'condition.jpg', contentType: 'image/jpeg' })
         .expect((res) => expect([403, 404]).toContain(res.status));
+    });
+  });
+
+  // Owner 2026-12-01: work done by date — the list a company claims from.
+  describe('work done by date', () => {
+    const today = new Date(Date.now() + 8 * 60 * 60 * 1000).toISOString().slice(0, 10);
+    const workDone = (who: string, query: Record<string, string>) =>
+      http(app, token[who])
+        .get(`/api/v1/maintenance-tasks/work-done?${new URLSearchParams({ from: today, to: today, ...query })}`)
+        .expect(200);
+
+    it('lists what was marked done today (by the done date), not what is still open', async () => {
+      const res = await workDone('mgrA', {});
+      const ids = res.body.rows.map((row: { id: string }) => row.id);
+      expect(ids).toContain(createdDefects[0]);
+      expect(ids).not.toContain(createdDefects[1]); // still to do
+      const row = res.body.rows.find((item: { id: string }) => item.id === createdDefects[0]);
+      expect(row).toMatchObject({
+        day: today,
+        status: 'COMPLETED',
+        isNewFinding: true,
+        category: 'RENTIS',
+        asset: { assetCode: 'FN-POLE-2' },
+        pencawang: { siteVisitId: F.visit, name: 'Finding Pencawang' },
+        photos: { BEFORE: 1, AFTER: 1 },
+      });
+      expect(res.body.totals.byDay).toEqual(expect.arrayContaining([expect.objectContaining({ day: today })]));
+    });
+
+    it('"verified only" and the sign-off date leave out work still waiting for TNB', async () => {
+      const verifiedOnly = await workDone('mgrA', { status: 'VERIFIED' });
+      expect(verifiedOnly.body.rows.map((row: { id: string }) => row.id)).not.toContain(createdDefects[0]);
+      const bySignOff = await workDone('mgrA', { dateBy: 'VERIFIED' });
+      expect(bySignOff.body.rows.map((row: { id: string }) => row.id)).not.toContain(createdDefects[0]);
+    });
+
+    it('another company does not see it; the Excel downloads', async () => {
+      const other = await workDone('mgrB', {});
+      expect(other.body.rows.map((row: { id: string }) => row.id)).not.toContain(createdDefects[0]);
+      const xlsx = await http(app, token.mgrA)
+        .get(`/api/v1/maintenance-tasks/work-done.xlsx?from=${today}&to=${today}`)
+        .expect(200);
+      expect(xlsx.headers['content-disposition']).toContain(`kerja-siap-${today}_${today}.xlsx`);
+    });
+
+    it('report-period by the done date: verified later still counts on the day it was done', async () => {
+      const awaiting = await http(app, token.mgrA)
+        .get(`/api/v1/maintenance-tasks/report-period?from=${today}&to=${today}&dateBy=COMPLETED&status=BOTH`)
+        .expect(200);
+      expect(awaiting.body.targets.map((target: { siteVisitId: string }) => target.siteVisitId)).toContain(F.visit);
+
+      // TNB signs it off tomorrow: by the done date it stays in today's period.
+      const tomorrow = new Date(Date.now() + 32 * 60 * 60 * 1000);
+      await prisma.defect.update({
+        where: { id: createdDefects[0] },
+        data: { lifecycleStatus: 'CLOSED', status: 'CLOSED', closureVerifiedAt: tomorrow, closedAt: tomorrow },
+      });
+      try {
+        const verified = await http(app, token.mgrA)
+          .get(`/api/v1/maintenance-tasks/report-period?from=${today}&to=${today}&dateBy=COMPLETED&status=VERIFIED`)
+          .expect(200);
+        expect(verified.body.targets.map((target: { siteVisitId: string }) => target.siteVisitId)).toContain(F.visit);
+        const bySignOff = await http(app, token.mgrA)
+          .get(`/api/v1/maintenance-tasks/report-period?from=${today}&to=${today}&status=VERIFIED`)
+          .expect(200);
+        expect(bySignOff.body.targets.map((target: { siteVisitId: string }) => target.siteVisitId)).not.toContain(F.visit);
+        const done = await workDone('mgrA', { status: 'VERIFIED' });
+        expect(done.body.rows.find((row: { id: string }) => row.id === createdDefects[0])).toMatchObject({
+          status: 'VERIFIED',
+        });
+      } finally {
+        await prisma.defect.update({
+          where: { id: createdDefects[0] },
+          data: { lifecycleStatus: 'COMPLETED', status: 'RESOLVED', closureVerifiedAt: null, closedAt: null },
+        });
+      }
+    });
+  });
+
+  // Owner 2026-12-01: a Kejanggalan added by mistake can be deleted by whoever added it.
+  describe('delete a mistaken finding', () => {
+    const remove = (who: string, defectId: string) =>
+      http(app, token[who]).del(`/api/v1/maintenance-work/findings/${defectId}`);
+    let mistaken: string;
+
+    beforeAll(async () => {
+      const res = await add('techA', {
+        assetId: F.asset[1],
+        customLabel: 'Salah tekan',
+        category: 'SELENGGARAAN',
+        clientRef: 'finding-mistake',
+      }).expect(201);
+      mistaken = res.body.defectId;
+      await http(app, token.techA)
+        .post(`/api/v1/defects/${mistaken}/evidence-images`)
+        .attach('file', JPEG, { filename: 'photo.jpg', contentType: 'image/jpeg' })
+        .field('evidenceType', 'BEFORE')
+        .expect(201);
+    });
+
+    afterAll(async () => {
+      await prisma.defectEvidenceImageArchive.deleteMany({ where: { defectId: mistaken } });
+      await rm(buildDefectEvidenceImagesDirectory(mistaken), { recursive: true, force: true });
+    });
+
+    it('the pack offers Delete to the one who added it only', async () => {
+      expect(findingOn(await pack('techA'), mistaken)).toMatchObject({ canDelete: true });
+      expect(findingOn(await pack('mgrA'), mistaken)).toMatchObject({ canDelete: false });
+      // A survey Kejanggalan never offers it.
+      expect(findingOn(await pack('techA'), F.surveyDefect)).toMatchObject({ canDelete: false });
+    });
+
+    it('someone else (even their manager) cannot delete it; a survey Kejanggalan cannot be deleted', async () => {
+      await remove('mgrA', mistaken).expect(403);
+      await remove('mgrB', mistaken).expect(403);
+      await remove('techA', F.surveyDefect).expect(403);
+    });
+
+    it('the adder deletes it: gone from the pole, its photo archived, the survey untouched', async () => {
+      await remove('techA', mistaken).expect(200);
+      expect(await prisma.defect.count({ where: { id: mistaken } })).toBe(0);
+      expect(await prisma.inspectionItemResult.count({ where: { clientRef: 'finding-mistake' } })).toBe(0);
+      const archived = await prisma.defectEvidenceImageArchive.findMany({ where: { defectId: mistaken } });
+      expect(archived).toHaveLength(1);
+      expect(archived[0]).toMatchObject({ evidenceType: 'BEFORE', deletedByUserId: IDS.user.techA });
+      expect(findingOn(await pack('techA'), mistaken)).toBeUndefined();
+      expect(await prisma.defect.count({ where: { id: F.surveyDefect } })).toBe(1);
+      await remove('techA', mistaken).expect(404);
+    });
+
+    it('once TNB has verified it, it can no longer be deleted', async () => {
+      await prisma.defect.update({ where: { id: createdDefects[0] }, data: { lifecycleStatus: 'CLOSED' } });
+      try {
+        await remove('techA', createdDefects[0]).expect(400);
+      } finally {
+        await prisma.defect.update({ where: { id: createdDefects[0] }, data: { lifecycleStatus: 'COMPLETED' } });
+      }
+    });
+
+    it('ADMIN may delete anyone’s finding; the defect page tells who added it', async () => {
+      const target = createdDefects[1]; // techA's free-text finding
+      const detail = await http(app, token.adminT1).get(`/api/v1/defects/${target}`).expect(200);
+      expect(detail.body.findingAddedByUserId).toBe(IDS.user.techA);
+      await remove('adminT1', target).expect(200);
+      expect(await prisma.defect.count({ where: { id: target } })).toBe(0);
     });
   });
 });

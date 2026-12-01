@@ -57,6 +57,8 @@ export type WorkKejanggalan = {
   isNewFinding?: boolean;
   addedBy?: string | null;
   addedAt?: string | null;
+  /** The one who added this finding may delete it until TNB verifies. Absent in older packs. */
+  canDelete?: boolean;
   /** TNB feedback #1 — materials used for the repair (absent in older packs). */
   materials?: MaterialLine[];
   /** Plan §20 (P2): the kind of repair done (Rentis: KAEDAH LAZIM …). */

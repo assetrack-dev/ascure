@@ -46,6 +46,17 @@ export function deleteRepairPhoto(token: string, imageId: string) {
   );
 }
 
+/**
+ * Delete a Kejanggalan the caller added by mistake during maintenance (a "new
+ * finding", never a survey one) — only its adder or ADMIN, until TNB verifies.
+ */
+export function deleteFinding(token: string, defectId: string) {
+  return apiRequest<{ id: string; deleted: boolean }>(
+    `/maintenance-work/findings/${encodeURIComponent(defectId)}`,
+    { token, method: "DELETE" },
+  );
+}
+
 /** Move a repair photo to another stage (fix a wrong Before / After). */
 export function relabelRepairPhoto(token: string, imageId: string, evidenceType: "BEFORE" | "DURING" | "AFTER") {
   return apiRequest<{ id: string; evidenceType: string }>(

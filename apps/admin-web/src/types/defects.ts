@@ -217,6 +217,8 @@ export interface DefectDetail extends DefectListItem {
   checklistItemId?: string | null;
   /** Added during maintenance, not in the survey (plan §13). */
   isNewFinding?: boolean;
+  /** Who added the finding — they (or ADMIN) may delete it until TNB verifies. */
+  findingAddedByUserId?: string | null;
   checklistRemark: string | null;
   result: string | null;
   cycleNumber?: number;

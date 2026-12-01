@@ -9,6 +9,7 @@ import type {
   TaskItems,
   TnbPerformance,
   TnbToday,
+  WorkDone,
 } from "@/types/maintenance-tasks";
 
 const base = "/maintenance-tasks";
@@ -55,6 +56,16 @@ export function startRepairReportsByDate(token: string, options: ReportPeriodOpt
     token,
     body: JSON.stringify(body),
   });
+}
+
+/** Owner 2026-12-01: every Kejanggalan done (or verified) in a period — the claim list. */
+export function fetchWorkDone(token: string, options: ReportPeriodOptions) {
+  return apiRequest<WorkDone>(`${base}/work-done?${query({ ...options })}`, { token });
+}
+
+export async function downloadWorkDoneXlsx(token: string, options: ReportPeriodOptions) {
+  const { blob, filename } = await apiRequestBlob(`${base}/work-done.xlsx?${query({ ...options })}`, { token });
+  triggerBrowserDownload(blob, filename ?? `kerja-siap-${options.from}_${options.to}.xlsx`);
 }
 
 /** Plan §21.2 #1: TNB Today (default today). */
