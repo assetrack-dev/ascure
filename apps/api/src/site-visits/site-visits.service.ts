@@ -863,7 +863,26 @@ export class SiteVisitsService {
     }
 
     await this.assertCanReassignBetween(user, fromTeam, toTeam);
-    await this.assertOutgoingTeamSynced(fromTeam.id);
+
+    // Override for a team that left with work stuck on a phone that will never
+    // sync again: ADMIN or the company MANAGER may skip the gate, and the
+    // skipped members go into the audit reason so the gap stays visible.
+    let auditReason = dto.reason;
+    if (dto.skipUnsyncedCheck) {
+      if (user.role !== UserRole.ADMIN && user.role !== UserRole.MANAGER) {
+        throw new ForbiddenException(
+          'Only an administrator or the company manager can reassign before the outgoing team has synced.',
+        );
+      }
+      const skipped = await this.findOutgoingTeamUnsynced(fromTeam.id);
+      if (skipped.length > 0) {
+        auditReason = `${dto.reason} [Reassigned without waiting for sync — still unsent on phone: ${skipped
+          .map((member) => `${member.name} (${member.syncPendingCount})`)
+          .join(', ')}]`;
+      }
+    } else {
+      await this.assertOutgoingTeamSynced(fromTeam.id);
+    }
 
     // Billing snapshot for the OUTGOING team at the handover (ADR 0002 §5).
     const contributionData = await this.buildContributionSnapshot(
@@ -879,7 +898,7 @@ export class SiteVisitsService {
           siteVisitId: siteVisit.id,
           fromTeamId: fromTeam.id,
           toTeamId: toTeam.id,
-          reason: dto.reason,
+          reason: auditReason,
           reassignedByUserId: user.id,
         },
       }),
@@ -973,7 +992,24 @@ export class SiteVisitsService {
    * for the live pilot.
    */
   private async assertOutgoingTeamSynced(fromTeamId: string) {
-    const pendingMember = await this.prisma.user.findFirst({
+    const pendingMembers = await this.findOutgoingTeamUnsynced(fromTeamId);
+    const pendingMember = pendingMembers[0];
+
+    if (pendingMember) {
+      // `code` + `pendingMembers` let the office console offer the
+      // ADMIN/MANAGER override (skipUnsyncedCheck) instead of a dead end.
+      throw new ConflictException({
+        statusCode: 409,
+        error: 'Conflict',
+        code: 'OUTGOING_TEAM_UNSYNCED',
+        message: `Cannot reassign yet — ${pendingMember.name} still has ${pendingMember.syncPendingCount} unsynced change(s) on their device. Wait for the outgoing team's app to finish syncing, then try again.`,
+        pendingMembers,
+      });
+    }
+  }
+
+  private findOutgoingTeamUnsynced(fromTeamId: string) {
+    return this.prisma.user.findMany({
       where: {
         isActive: true,
         syncPendingCount: { gt: 0 },
@@ -981,15 +1017,9 @@ export class SiteVisitsService {
           some: { teamId: fromTeamId, isActive: true },
         },
       },
-      select: { name: true, syncPendingCount: true },
+      select: { name: true, syncPendingCount: true, syncReportedAt: true },
       orderBy: { syncPendingCount: 'desc' },
     });
-
-    if (pendingMember) {
-      throw new ConflictException(
-        `Cannot reassign yet — ${pendingMember.name} still has ${pendingMember.syncPendingCount} unsynced change(s) on their device. Wait for the outgoing team's app to finish syncing, then try again.`,
-      );
-    }
   }
 
   /**
