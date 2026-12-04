@@ -47,6 +47,14 @@ const SUBMITTED: DefectLifecycleStatus[] = [
   DefectLifecycleStatus.VERIFICATION_PENDING,
 ];
 
+/** A send-back moves it back to IN_PROGRESS from submitted or closed. */
+const SENT_BACK_FROM: DefectLifecycleStatus[] = [...SUBMITTED, DefectLifecycleStatus.CLOSED];
+
+/** Back in progress although it was marked done before (maintainedAt kept) = sent back. */
+function isSentBack(defect: { lifecycleStatus: DefectLifecycleStatus | null; maintainedAt: Date | null }) {
+  return defect.lifecycleStatus === DefectLifecycleStatus.IN_PROGRESS && defect.maintainedAt !== null;
+}
+
 function workState(defect: {
   lifecycleStatus: DefectLifecycleStatus | null;
   status: DefectStatus;
@@ -156,6 +164,7 @@ export class MaintenanceWorkService {
       select: {
         lifecycleStatus: true,
         status: true,
+        maintainedAt: true,
         maintenanceCategory: true,
         isEmergency: true,
         inspectionItemResult: {
@@ -174,6 +183,8 @@ export class MaintenanceWorkService {
 
     type Acc = {
       counts: Counts;
+      /** Back in progress after being marked done = sent back by TNB / the main contractor. */
+      sentBack: number;
       poles: Set<string>;
       emergencies: number;
       categories: Set<MaintenanceCategory>;
@@ -186,10 +197,11 @@ export class MaintenanceWorkService {
       const inspection = defect.inspectionItemResult.inspection;
       let acc = byVisit.get(inspection.siteVisitId);
       if (!acc) {
-        acc = { counts: emptyCounts(), poles: new Set(), emergencies: 0, categories: new Set(), lat: 0, lng: 0, located: 0 };
+        acc = { counts: emptyCounts(), sentBack: 0, poles: new Set(), emergencies: 0, categories: new Set(), lat: 0, lng: 0, located: 0 };
         byVisit.set(inspection.siteVisitId, acc);
       }
       acc.counts[workState(defect)] += 1;
+      if (isSentBack(defect)) acc.sentBack += 1;
       acc.categories.add(defect.maintenanceCategory ?? MaintenanceCategory.SELENGGARAAN);
       if (defect.isEmergency && workState(defect) !== 'CLOSED') acc.emergencies += 1;
       if (!acc.poles.has(inspection.assetId)) {
@@ -241,6 +253,8 @@ export class MaintenanceWorkService {
           poleCount: acc.poles.size,
           emergencyCount: acc.emergencies,
           counts: acc.counts,
+          // Mobile blueprint Phase 1: the crew sees rejected work per package.
+          sentBackCount: acc.sentBack,
           center:
             acc.located > 0
               ? { latitude: acc.lat / acc.located, longitude: acc.lng / acc.located }
@@ -281,11 +295,17 @@ export class MaintenanceWorkService {
         repairMethod: { select: { id: true, label: true } },
         assignedToTeam: { select: { id: true, name: true } },
         assignedTeam: { select: { id: true, name: true } },
+        // The latest send-back (reject / re-open after it was marked done or
+        // verified) — not the crew's own first photo moving it to IN_PROGRESS.
         timelineEntries: {
-          where: { type: 'STATUS_CHANGED', toLifecycleStatus: DefectLifecycleStatus.IN_PROGRESS },
+          where: {
+            type: 'STATUS_CHANGED',
+            toLifecycleStatus: DefectLifecycleStatus.IN_PROGRESS,
+            fromLifecycleStatus: { in: SENT_BACK_FROM },
+          },
           orderBy: { createdAt: 'desc' },
           take: 1,
-          select: { comment: true, createdAt: true },
+          select: { comment: true, createdAt: true, createdBy: { select: { name: true } } },
         },
         evidenceImages: {
           where: { evidenceType: { in: ['BEFORE', 'DURING', 'AFTER'] } },
@@ -449,6 +469,8 @@ export class MaintenanceWorkService {
       )?.dueDate;
 
       const isNewFinding = item.source === InspectionItemResultSource.MAINTENANCE_FINDING;
+      const sentBack = isSentBack(defect);
+      const sentBackEntry = defect.timelineEntries[0];
       pole.kejanggalan.push({
         id: defect.id,
         label: item.label,
@@ -470,8 +492,12 @@ export class MaintenanceWorkService {
         maintenanceNotes: defect.maintenanceNotes,
         submittedAt: defect.maintainedAt?.toISOString() ?? null,
         team: defect.assignedToTeam ?? defect.assignedTeam,
-        // Why TNB / the main contractor sent it back, if they did.
-        sentBackReason: state === 'IN_PROGRESS' ? defect.timelineEntries[0]?.comment ?? null : null,
+        // Why, when and by whom TNB / the main contractor sent it back, if they
+        // did (mobile blueprint Phase 1: a new AFTER photo is needed after sentBackAt).
+        sentBack: sentBack,
+        sentBackReason: sentBack ? sentBackEntry?.comment ?? null : null,
+        sentBackAt: sentBack ? sentBackEntry?.createdAt.toISOString() ?? null : null,
+        sentBackBy: sentBack ? sentBackEntry?.createdBy?.name ?? null : null,
         dueDate: packageDue?.toISOString() ?? null,
         surveyedAt: item.inspection.submittedAt?.toISOString() ?? null,
         surveyPhotos: surveyPhotos.map((image) => ({ id: image.id, url: image.url, sizeBytes: image.sizeBytes })),
