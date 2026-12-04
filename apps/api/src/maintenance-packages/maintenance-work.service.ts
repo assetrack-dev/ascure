@@ -87,12 +87,24 @@ export class MaintenanceWorkService {
     /** Which owners (company, team) count as this user's — for pole pickers. */
     owns: (target: { organizationId: string | null; teamId: string | null }) => boolean;
   }> {
-    if (!user.organizationId) {
-      throw new ForbiddenException('Your account is not linked to a maintenance company.');
-    }
     const tenant: Prisma.DefectWhereInput = {
       inspectionItemResult: { isDefect: true, inspection: { tenantId: user.tenantId } },
     };
+
+    // Mobile blueprint Phase 2: Admin previews the crew's screens ("View as")
+    // with real data — every routed Kejanggalan of the tenant, as a manager
+    // sees its company's (the phone shows a manager's pack read-only).
+    if (user.role === UserRole.ADMIN) {
+      return {
+        role: 'MANAGER',
+        where: { ...tenant, maintenanceOrganizationId: { not: null } },
+        owns: () => true,
+      };
+    }
+
+    if (!user.organizationId) {
+      throw new ForbiddenException('Your account is not linked to a maintenance company.');
+    }
 
     if (user.role === UserRole.MANAGER) {
       const ctx = await buildScopeContext(this.prisma, user);

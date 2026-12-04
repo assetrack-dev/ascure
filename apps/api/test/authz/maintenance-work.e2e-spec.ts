@@ -131,6 +131,7 @@ describe('Authz · maintenance work (mobile crew scope)', () => {
     token.supA = await login(app, EMAILS.supA);
     token.techA = await login(app, EMAILS.techA);
     token.mgrB = await login(app, EMAILS.mgrB);
+    token.adminT1 = await login(app, EMAILS.adminT1);
   });
 
   afterAll(async () => {
@@ -223,6 +224,15 @@ describe('Authz · maintenance work (mobile crew scope)', () => {
       await prisma.defectTimelineEntry.deleteMany({ where: { defectId: id } });
       await prisma.defect.update({ where: { id }, data: { lifecycleStatus: 'ASSIGNED', status: 'OPEN', maintainedAt: null } });
     }
+  });
+
+  // Mobile blueprint Phase 2: Admin previews the crew screens with real data.
+  it('admin: every routed Kejanggalan of the tenant, as a manager (never legacy work)', async () => {
+    const list = await http(app, token.adminT1).get('/api/v1/maintenance-work').expect(200);
+    expect(list.body.role).toBe('MANAGER');
+    expect(list.body.packages.map((p: { siteVisitId: string }) => p.siteVisitId)).toContain(W.visit);
+    const detail = await http(app, token.adminT1).get(`/api/v1/maintenance-work/${W.visit}`).expect(200);
+    expect(idsIn(detail.body)).toEqual([defectId('otherTeam'), defectId('pool'), defectId('teamA')].sort());
   });
 
   it('a repair photo shows up on the work pack', async () => {
