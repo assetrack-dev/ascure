@@ -996,13 +996,18 @@ export async function reassignSiteVisit(
   siteVisitId: string,
   toTeamId: string,
   reason: string,
+  skipUnsyncedCheck = false,
 ): Promise<SiteVisitDetail> {
   const payload = await apiRequest<unknown>(
     `/site-visits/${encodeURIComponent(siteVisitId)}/reassign`,
     {
       method: "POST",
       token,
-      body: JSON.stringify({ toTeamId, reason }),
+      body: JSON.stringify(
+        skipUnsyncedCheck
+          ? { toTeamId, reason, skipUnsyncedCheck: true }
+          : { toTeamId, reason },
+      ),
     },
   );
   const visit = normalizeSiteVisitDetail(payload);

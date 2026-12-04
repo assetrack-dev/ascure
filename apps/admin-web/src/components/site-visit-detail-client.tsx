@@ -1112,6 +1112,32 @@ function ContributionsPanel({
   );
 }
 
+interface UnsyncedMember {
+  name: string;
+  syncPendingCount: number;
+  syncReportedAt: string | null;
+}
+
+/** The API's 409 OUTGOING_TEAM_UNSYNCED body → the members still holding unsent work. */
+function readUnsyncedMembers(error: unknown): UnsyncedMember[] | null {
+  if (!(error instanceof ApiError) || error.status !== 409) {
+    return null;
+  }
+  const payload = error.payload as { code?: unknown; pendingMembers?: unknown } | null;
+  if (!payload || payload.code !== "OUTGOING_TEAM_UNSYNCED") {
+    return null;
+  }
+  const raw = Array.isArray(payload.pendingMembers) ? payload.pendingMembers : [];
+  return raw.map((entry) => {
+    const row = (entry ?? {}) as Record<string, unknown>;
+    return {
+      name: typeof row.name === "string" ? row.name : "A team member",
+      syncPendingCount: typeof row.syncPendingCount === "number" ? row.syncPendingCount : 0,
+      syncReportedAt: typeof row.syncReportedAt === "string" ? row.syncReportedAt : null,
+    };
+  });
+}
+
 function ReassignTeamPanel({
   visit,
   token,
@@ -1132,6 +1158,10 @@ function ReassignTeamPanel({
   const [reason, setReason] = useState("");
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState("");
+  // Set when the API refuses because the outgoing team's phones still hold
+  // unsent work; offers the ADMIN / company-MANAGER "reassign anyway" override.
+  const [unsynced, setUnsynced] = useState<UnsyncedMember[] | null>(null);
+  const [skipUnsynced, setSkipUnsynced] = useState(false);
 
   useEffect(() => {
     if (!open || teamsLoaded || !token) {
@@ -1230,12 +1260,25 @@ function ReassignTeamPanel({
     setError("");
 
     try {
-      const next = await reassignSiteVisit(token, visit.id, toTeamId, reason.trim());
+      const next = await reassignSiteVisit(
+        token,
+        visit.id,
+        toTeamId,
+        reason.trim(),
+        Boolean(unsynced) && skipUnsynced,
+      );
       onReassigned(next);
       setOpen(false);
       setToTeamId("");
       setReason("");
+      setUnsynced(null);
+      setSkipUnsynced(false);
     } catch (reassignError) {
+      const members = readUnsyncedMembers(reassignError);
+      if (members) {
+        setUnsynced(members);
+        return;
+      }
       setError(
         reassignError instanceof Error
           ? reassignError.message
@@ -1329,8 +1372,54 @@ function ReassignTeamPanel({
             className={`${filterControlClass} mt-1.5 !h-auto w-full resize-none py-2`}
           />
 
+          {unsynced ? (
+            <div className="mt-3 rounded-[var(--radius-control)] border border-[var(--warning-border)] bg-[var(--warning-bg)] px-3 py-2.5 text-sm text-[var(--warning-text)]">
+              <div className="flex items-center gap-2 font-semibold">
+                <AlertTriangle size={15} className="shrink-0" />
+                {currentTeamLabel} still has unsent work on these phones
+              </div>
+              <ul className="mt-1.5 list-disc pl-6">
+                {unsynced.map((member, index) => (
+                  <li key={`${member.name}-${index}`}>
+                    <span className="font-semibold">{member.name}</span> —{" "}
+                    {member.syncPendingCount} unsent
+                    {member.syncReportedAt
+                      ? ` (last report ${new Date(member.syncReportedAt).toLocaleString("en-MY", {
+                          day: "numeric",
+                          month: "short",
+                          hour: "2-digit",
+                          minute: "2-digit",
+                        })})`
+                      : ""}
+                  </li>
+                ))}
+              </ul>
+              <p className="mt-1.5">
+                Best: ask them to open ASCURE online and tap Retry Sync, then reassign. If the
+                phone will never sync (the team has left), you can reassign anyway.
+              </p>
+              <label className="mt-2 flex cursor-pointer items-start gap-2 font-semibold">
+                <input
+                  type="checkbox"
+                  checked={skipUnsynced}
+                  onChange={(event) => setSkipUnsynced(event.target.checked)}
+                  className="mt-0.5"
+                />
+                <span>
+                  Reassign anyway. The unsent items stay on those phones and will NOT move
+                  with the survey. (Admin or company manager only — recorded in the
+                  reassignment history.)
+                </span>
+              </label>
+            </div>
+          ) : null}
+
           <div className="mt-3 flex gap-2">
-            <Tbtn variant="primary" disabled={!canSubmit} onClick={() => void submit()}>
+            <Tbtn
+              variant="primary"
+              disabled={!canSubmit || (Boolean(unsynced) && !skipUnsynced)}
+              onClick={() => void submit()}
+            >
               {submitting ? (
                 <RefreshCw size={15} className="animate-spin" />
               ) : (
@@ -1343,6 +1432,8 @@ function ReassignTeamPanel({
               onClick={() => {
                 setOpen(false);
                 setError("");
+                setUnsynced(null);
+                setSkipUnsynced(false);
               }}
             >
               Cancel
