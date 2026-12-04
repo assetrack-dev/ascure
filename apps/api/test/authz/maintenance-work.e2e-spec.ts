@@ -191,6 +191,40 @@ describe('Authz · maintenance work (mobile crew scope)', () => {
     expect(list.body.packages.map((p: { siteVisitId: string }) => p.siteVisitId)).not.toContain(W.visit);
   });
 
+  // Mobile blueprint Phase 1: the crew sees what was sent back, when and by whom.
+  it('a send-back carries its reason, time and author; the crew starting work does not count', async () => {
+    const id = defectId('teamA');
+    const doneAt = new Date('2026-12-01T03:00:00Z');
+    const sentAt = new Date('2026-12-02T02:14:00Z');
+    try {
+      // The crew's first photo moved it ASSIGNED → IN_PROGRESS: not a send-back.
+      await prisma.defect.update({ where: { id }, data: { lifecycleStatus: 'IN_PROGRESS', status: 'IN_PROGRESS' } });
+      await prisma.defectTimelineEntry.create({
+        data: { defectId: id, type: 'STATUS_CHANGED', fromLifecycleStatus: 'ASSIGNED', toLifecycleStatus: 'IN_PROGRESS', comment: 'Repair started', createdByUserId: IDS.user.techA },
+      });
+      let detail = await http(app, token.techA).get(`/api/v1/maintenance-work/${W.visit}`).expect(200);
+      let item = detail.body.poles.flatMap((pole: { kejanggalan: Array<Record<string, unknown>> }) => pole.kejanggalan).find((k: { id: string }) => k.id === id);
+      expect(item).toMatchObject({ sentBack: false, sentBackReason: null, sentBackAt: null });
+
+      // Marked done, then TNB sent it back.
+      await prisma.defect.update({ where: { id }, data: { maintainedAt: doneAt } });
+      await prisma.defectTimelineEntry.create({
+        data: { defectId: id, type: 'STATUS_CHANGED', fromLifecycleStatus: 'COMPLETED', toLifecycleStatus: 'IN_PROGRESS', comment: 'Gambar SELEPAS kabur', createdByUserId: IDS.user.mgrA, createdAt: sentAt },
+      });
+      detail = await http(app, token.techA).get(`/api/v1/maintenance-work/${W.visit}`).expect(200);
+      item = detail.body.poles.flatMap((pole: { kejanggalan: Array<Record<string, unknown>> }) => pole.kejanggalan).find((k: { id: string }) => k.id === id);
+      expect(item).toMatchObject({ sentBack: true, sentBackReason: 'Gambar SELEPAS kabur', sentBackAt: sentAt.toISOString() });
+      expect(typeof item.sentBackBy).toBe('string');
+
+      const list = await http(app, token.techA).get('/api/v1/maintenance-work').expect(200);
+      const pkg = list.body.packages.find((p: { siteVisitId: string }) => p.siteVisitId === W.visit);
+      expect(pkg.sentBackCount).toBe(1);
+    } finally {
+      await prisma.defectTimelineEntry.deleteMany({ where: { defectId: id } });
+      await prisma.defect.update({ where: { id }, data: { lifecycleStatus: 'ASSIGNED', status: 'OPEN', maintainedAt: null } });
+    }
+  });
+
   it('a repair photo shows up on the work pack', async () => {
     await prisma.defectEvidenceImage.create({
       data: { defectId: defectId('teamA'), evidenceType: 'BEFORE', fileName: 'b.jpg', storageKey: 'k', url: '/uploads/defects/x/b.jpg' },
