@@ -1564,6 +1564,9 @@ export class ReportsService {
         mainhead: true,
         mainheadRecord: { select: { name: true } },
         lifecycleStatus: true,
+        // SAVT route visits also hang off a Pencawang (their From end) — they
+        // must not drive this SAVR list's status/dates/report (see loop below).
+        operationalScope: true,
         checkInLatitude: true,
         checkInLongitude: true,
         // Presence only — enough to know the visit carries a compiled report.
@@ -1592,7 +1595,49 @@ export class ReportsService {
     // report yet while an older completed cycle still holds the only PDF, so
     // keying the download off the latest visit would hide an existing report.
     const reportVisitBySubstation = new Map<string, string>();
+    // Check-in GPS from a SAVT route visit — used only when the Pencawang has no
+    // SAVR check-in (a route's check-in is not necessarily AT the Pencawang).
+    const routeCoordsBySubstation = new Map<
+      string,
+      { latitude: number; longitude: number }
+    >();
+    // Same idea for the mainhead name: SAVR visit first, route visit as fallback.
+    const routeMainheadBySubstation = new Map<string, string>();
     for (const visit of visits) {
+      // The `in` filter above only matches real Pencawang ids — a standalone
+      // visit (substationId null) can never appear here.
+      const subId = visit.substationId;
+      if (!subId) continue;
+
+      // A SAVT route survey is linked to its From Pencawang, so a newer route
+      // visit used to win "most recent" and replace the Pencawang's SAVR status
+      // (PE JELWEL: SAVR In Review shown as the route's In Progress). SAVT
+      // routes have their own list (listSavtRoutes); here they only lend a
+      // mainhead name and a fallback coordinate. Null scope = legacy SAVR.
+      if (visit.operationalScope === OperationalScope.SAVT) {
+        if (
+          !routeCoordsBySubstation.has(subId) &&
+          visit.checkInLatitude != null &&
+          visit.checkInLongitude != null
+        ) {
+          routeCoordsBySubstation.set(subId, {
+            latitude: visit.checkInLatitude,
+            longitude: visit.checkInLongitude,
+          });
+        }
+        const routeMainhead = (
+          visit.mainheadRecord?.name ??
+          visit.mainhead ??
+          ''
+        ).trim();
+        // Visits are newest-first, so a SAVR mainhead seen later must still
+        // win: only remember the route's as a fallback.
+        if (routeMainhead && !routeMainheadBySubstation.has(subId)) {
+          routeMainheadBySubstation.set(subId, routeMainhead);
+        }
+        continue;
+      }
+
       if (visit.lifecycleStatus) {
         let statuses = statusesBySubstation.get(visit.substationId);
         if (!statuses) {
@@ -1643,13 +1688,19 @@ export class ReportsService {
 
     return substations.map(({ _count, ...substation }) => {
       const displayStatus = displayStatusBySubstation.get(substation.id) ?? null;
-      const coords = coordsBySubstation.get(substation.id) ?? null;
+      const coords =
+        coordsBySubstation.get(substation.id) ??
+        routeCoordsBySubstation.get(substation.id) ??
+        null;
       const reportVisitId = reportVisitBySubstation.get(substation.id) ?? null;
       const hasManualLocation =
         substation.latitude != null && substation.longitude != null;
       return {
         ...substation,
-        mainhead: mainheadBySubstation.get(substation.id) ?? null,
+        mainhead:
+          mainheadBySubstation.get(substation.id) ??
+          routeMainheadBySubstation.get(substation.id) ??
+          null,
         // Manual office pin first; else the latest check-in GPS.
         latitude: hasManualLocation ? substation.latitude : (coords?.latitude ?? null),
         longitude: hasManualLocation
